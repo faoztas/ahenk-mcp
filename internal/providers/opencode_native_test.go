@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/faoztas/ahenk-mcp/internal/execution"
 
 	"github.com/faoztas/ahenk-mcp/internal/model"
+	"github.com/faoztas/ahenk-mcp/internal/providers/testdata/providerfixture"
 )
 
 type openCodeNativeTestTransport func(*http.Request) (*http.Response, error)
@@ -31,139 +33,205 @@ func TestOpenCodeNativeTransportRequiresExactModel(t *testing.T) {
 	}
 }
 
+type nativeReceiptCase struct {
+	name             string
+	failure          string
+	savedPermissions bool
+	wantPrompts      int
+	wantRejects      int
+	before           string
+	after            string
+}
+
 func TestOpenCodeNativeGuardAndPrompt(t *testing.T) {
-	for _, tc := range []struct {
-		name             string
-		failure          string
-		savedPermissions bool
-		wantPrompts      int
-		wantRejects      int
-		before           string
-		after            string
-	}{
+	for _, tc := range []nativeReceiptCase{
 		{name: "terminal text and observed usage", wantPrompts: 1},
 		{name: "rejects permission and interrupts the owned session", failure: "PERMISSION_DENIED", wantPrompts: 1, wantRejects: 1},
 		{name: "never prompts with saved permissions", failure: "POLICY_DENIED", savedPermissions: true},
 		{name: "wrong model", failure: "POLICY_DENIED", wantPrompts: 1,
-			before: `"id":"glm-5.3-flash-free"`, after: `"id":"deepseek-v4.1-flash-free"`},
+			before: `"id":"big-pickle"`, after: `"id":"deepseek-v4.1-flash-free"`},
 		{name: "tool content takes precedence over upstream retry", failure: "PERMISSION_DENIED", wantPrompts: 1,
 			before: `"content":[{"type":"reasoning"`, after: `"retry":{"error":{"status":429,"retryAfterMs":30000}},"content":[{"type":"tool"`},
 		{name: "upstream retry interrupts the owned session", failure: "RATE_LIMIT", wantPrompts: 1,
 			before: `"finish":"stop",`, after: `"finish":"stop","retry":{"error":{"status":429,"retryAfterMs":30000}},`},
 		{name: "missing reported cost", failure: "ZERO_COST_UNVERIFIED", wantPrompts: 1,
 			before: `"cost":0,`},
+
+		{name: "underflow is not zero", failure: "ZERO_COST_UNVERIFIED", wantPrompts: 1, before: `"cost":0,`, after: `"cost":1e-999,`},
+		{name: "negative zero is ambiguous", failure: "ZERO_COST_UNVERIFIED", wantPrompts: 1, before: `"cost":0,`, after: `"cost":-0,`},
+		{name: "cost alias last", failure: "INVALID_OUTPUT", wantPrompts: 1, before: `"cost":0,`, after: `"cost":1,"Cost":0,`},
+		{name: "cost alias first", failure: "INVALID_OUTPUT", wantPrompts: 1, before: `"cost":0,`, after: `"COST":1,"cost":0,`},
+		{name: "cost alias alone", failure: "INVALID_OUTPUT", wantPrompts: 1, before: `"cost":0,`, after: `"cOSt":0,`},
+		{name: "Unicode cost alias first", failure: "INVALID_OUTPUT", wantPrompts: 1, before: `"cost":0,`, after: `"coſt":1,"cost":0,`},
+		{name: "Unicode cost alias last", failure: "INVALID_OUTPUT", wantPrompts: 1, before: `"cost":0,`, after: `"cost":0,"coſt":1,`},
+		{name: "Unicode cost alias alone", failure: "INVALID_OUTPUT", wantPrompts: 1, before: `"cost":0,`, after: `"coſt":0,`},
+		{name: "owned session and idle", wantPrompts: 1, before: `"agent":"build"`, after: `"agent":"build","sessionID":"ses_0123456789abcdefghij"`},
+		{name: "model alias", failure: "INVALID_OUTPUT", wantPrompts: 1, before: `"providerID":"opencode"`, after: `"providerId":"different","providerID":"opencode"`},
+		{name: "token alias", failure: "INVALID_OUTPUT", wantPrompts: 1, before: `"input":755`, after: `"Input":0,"input":755`},
+		{name: "duplicate zero last", failure: "INVALID_OUTPUT", wantPrompts: 1, before: `"cost":0,`, after: `"cost":1,"cost":0,`},
+		{name: "duplicate zero first", failure: "INVALID_OUTPUT", wantPrompts: 1, before: `"cost":0,`, after: `"cost":0,"cost":1,`},
+		{name: "null cost", failure: "ZERO_COST_UNVERIFIED", wantPrompts: 1, before: `"cost":0,`, after: `"cost":null,`},
+		{name: "string cost", failure: "INVALID_OUTPUT", wantPrompts: 1, before: `"cost":0,`, after: `"cost":"0",`},
+		{name: "wrong session", failure: "INVALID_OUTPUT", wantPrompts: 1, before: `"agent":"build"`, after: `"agent":"build","sessionID":"ses_00000000000000"`},
+		{name: "nonzero reported cost", failure: "ZERO_COST_UNVERIFIED", wantPrompts: 1, before: `"cost":0,`, after: `"cost":0.00001,`},
+		{name: "negative reported cost", failure: "ZERO_COST_UNVERIFIED", wantPrompts: 1, before: `"cost":0,`, after: `"cost":-1,`},
+		{name: "overflow cost", failure: "INVALID_OUTPUT", wantPrompts: 1, before: `"cost":0,`, after: `"cost":1e999,`},
+		{name: "decimal zero", wantPrompts: 1, before: `"cost":0,`, after: `"cost":0.0,`},
 		{name: "missing reported usage", failure: "INVALID_OUTPUT", wantPrompts: 1,
 			before: `"tokens":{"input":755,"output":17,"reasoning":69},`},
 		{name: "unsuccessful idle outcome", failure: "INVALID_OUTPUT", wantPrompts: 1,
 			before: `"outcome":"succeeded"`, after: `"outcome":"failed"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			const id = "glm-5.3-flash-free"
-			const dir = "/private/tmp/ahenk-native-fixture"
-			const sid = "ses_0123456789abcdefghij"
-			const requestID = "per_0123456789abcdefghij"
-			const path = "/api/session/" + sid
-			const prompt = "Synthetic marker request"
-			var messageID string
-			var prompts, rejects, interrupts int
-			runtime := openCodeRuntime{url: "http://127.0.0.1:54321", workdir: dir, http: &http.Client{Transport: openCodeNativeTestTransport(func(r *http.Request) (*http.Response, error) {
-				body, status := "", http.StatusOK
-				switch r.Method + " " + r.URL.RequestURI() {
-				case "GET /api/agent":
-					body = `{"location":{"directory":"` + dir + `"},"data":[{"id":"build","steps":2}]}`
-				case "GET /api/agent/title", "GET /api/agent/summary":
-					body, status = `{"_tag":"AgentNotFoundError"}`, http.StatusNotFound
-				case "GET /api/permission/saved":
-					body = `{"data":[]}`
-					if tc.savedPermissions {
-						body = `{"data":[{}]}`
-					}
-				case "GET /api/skill", "GET /api/mcp":
-					body = `{"data":[]}`
-				case "GET /api/integration/opencode":
-					body = `{"data":{"id":"opencode","connections":[]}}`
-				case "POST /api/session":
-					body = `{"data":{"id":"` + sid + `","title":"Ahenk synthetic task","agent":"build","model":{"id":"` + id + `","providerID":"opencode"},"location":{"directory":"` + dir + `"},"permissions":[{"action":"*","resource":"*","effect":"deny"},{"action":"read","resource":"*","effect":"ask"}]}}`
-				case "POST " + path + "/prompt":
-					prompts++
-					var input struct {
-						ID       string `json:"id"`
-						Text     string `json:"text"`
-						Delivery string `json:"delivery"`
-						Metadata struct {
-							Agent string            `json:"agent"`
-							Model map[string]string `json:"model"`
-						} `json:"metadata"`
-					}
-					if err := json.NewDecoder(r.Body).Decode(&input); err != nil || !strings.HasPrefix(input.ID, "msg_") || input.Text != prompt ||
-						input.Delivery != "steer" || input.Metadata.Agent != "build" || input.Metadata.Model["modelID"] != id || input.Metadata.Model["providerID"] != "opencode" {
-						t.Fatalf("unexpected native admission: %+v, %v", input, err)
-					}
-					messageID = input.ID
-					body = `{}`
-				case "GET " + path + "/permission":
-					body = `{"data":[]}`
-					if tc.wantRejects != 0 && rejects == 0 {
-						body = `{"data":[{"id":"` + requestID + `","sessionID":"` + sid + `","action":"read"}]}`
-					}
-				case "POST " + path + "/permission/" + requestID + "/reply":
-					rejects++
-					var reply map[string]string
-					if err := json.NewDecoder(r.Body).Decode(&reply); err != nil || len(reply) != 1 || reply["decision"] != "reject" {
-						t.Fatalf("unexpected permission response: %v, %v", reply, err)
-					}
-					status = http.StatusNoContent
-				case "POST " + path + "/interrupt?resume=false":
-					interrupts++
-					if r.Context().Err() != nil {
-						t.Fatal("owned session interrupt used a cancelled context")
-					}
-					body = `{"interrupted":true}`
-				case "GET " + path + "/message?limit=10":
-					if tc.wantRejects != 0 {
-						t.Fatal("waited for output despite pending permission")
-					}
-					body = `{"cursor":"ordinary-native-cursor","data":[{"type":"idle","outcome":"succeeded","time":{"created":4}},` +
-						`{"type":"assistant","agent":"build","model":{"id":"` + id + `","providerID":"opencode"},` +
-						`"content":[{"type":"reasoning","text":"not user output"},{"type":"text","text":"verified marker"}],` +
-						`"finish":"stop","cost":0,"tokens":{"input":755,"output":17,"reasoning":69},"time":{"created":2,"completed":3}},` +
-						`{"type":"user","id":"` + messageID + `","text":"` + prompt + `","time":{"created":1}}]}`
-					if tc.before != "" {
-						if !strings.Contains(body, tc.before) {
-							t.Fatal("case does not modify the native message history")
-						}
-						body = strings.Replace(body, tc.before, tc.after, 1)
-					}
-				default:
-					t.Fatalf("unexpected native request %s %s", r.Method, r.URL.RequestURI())
-				}
-				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
-			})}}
-			candidate := openCodeCatalogModel{ID: id, ModelID: id, Provider: "opencode", Type: "chat", Package: openCodeNativeSDK}
-			candidate.Settings.BaseURL = openCodeNativeURL
-			out, err := runtime.runNative(context.Background(), []openCodeCatalogModel{candidate}, id, prompt)
-			wantInterrupts := 0
-			if tc.wantPrompts == 1 && tc.failure != "" {
-				wantInterrupts = 1
-			}
-			if prompts != tc.wantPrompts || rejects != tc.wantRejects || interrupts != wantInterrupts {
-				t.Fatalf("unexpected control requests: prompts=%d rejects=%d interrupts=%d", prompts, rejects, interrupts)
-			}
+			task := model.Task{Mode: "read_only", DataClass: "synthetic"}
+			capability, out, err := runNativeReceiptFixture(t, tc, task)
 			if tc.failure != "" {
 				var fault *model.Fault
-				if !errors.As(err, &fault) || fault.Code != tc.failure || out.Summary != "" || out.OpenCode == nil || out.OpenCode.TerminalVerified {
+				if !errors.As(err, &fault) || fault.Code != tc.failure || out.Summary != "" || out.OpenCode == nil || out.OpenCode.TerminalVerified || out.OpenCode.Cost != nil {
 					t.Fatalf("failure = %v, output = %+v", err, out)
 				}
 				return
 			}
 			e := out.OpenCode
+			capability.Cost = e.Cost
+			if !MatchesCostReceipt(capability, task) || e.Cost.RuntimeVerified != "VERIFIED" {
+				t.Fatal("missing task-bound terminal receipt")
+			}
+			capability.OpenCodeCatalogSHA256 = model.Hash([]byte("changed"))
+			if MatchesCostReceipt(capability, task) {
+				t.Fatal("receipt reused after catalog changed")
+			}
 			if err != nil || out.Summary != "verified marker" || e == nil || !e.GuardVerified || !e.PromptSent || !e.TerminalVerified ||
-				e.NativeFinish != "stop" || e.Model != openCodeNativeModel || e.InputTokens != 755 || e.OutputTokens != 17 ||
+				e.NativeFinish != "stop" || e.Model != "opencode/big-pickle" || e.InputTokens != 755 || e.OutputTokens != 17 ||
 				e.ReasoningTokens != 69 || e.ReportedCost == nil || *e.ReportedCost != 0 {
 				t.Fatalf("unexpected verified result: %+v, %+v, %v", out, e, err)
 			}
 		})
 	}
+}
+
+// Keep the cross-package replay fixture identical to the receipt produced by
+// the real native adapter running against the in-memory transport.
+func TestOpenCodeNativeReceiptFixture(t *testing.T) {
+	c, out, err := runNativeReceiptFixture(t, nativeReceiptCase{wantPrompts: 1}, model.Task{Mode: "read_only", DataClass: "synthetic", ExecutionProfile: "analysis"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCandidate, wantOutput := providerfixture.NativeReceipt(t)
+	if !reflect.DeepEqual(c, wantCandidate) || !reflect.DeepEqual(out, wantOutput) {
+		t.Fatal("replay fixture differs from the native catalog admission or terminal receipt")
+	}
+}
+
+func runNativeReceiptFixture(t *testing.T, tc nativeReceiptCase, task model.Task) (model.Capability, execution.FixtureInput, error) {
+	t.Helper()
+	const id = "big-pickle"
+	const dir = "/private/tmp/ahenk-native-fixture"
+	const sid = "ses_0123456789abcdefghij"
+	const requestID = "per_0123456789abcdefghij"
+	const path = "/api/session/" + sid
+	const prompt = "Synthetic marker request"
+	marker := "verified marker"
+	if task.OpenCodeRecheck {
+		marker = model.OpenCodeRecheckMarker
+	}
+	var messageID string
+	var prompts, rejects, interrupts int
+	runtime := openCodeRuntime{url: "http://127.0.0.1:54321", workdir: dir, http: &http.Client{Transport: openCodeNativeTestTransport(func(r *http.Request) (*http.Response, error) {
+		body, status := "", http.StatusOK
+		switch r.Method + " " + r.URL.RequestURI() {
+		case "GET /api/agent":
+			body = `{"location":{"directory":"` + dir + `"},"data":[{"id":"build","steps":2}]}`
+		case "GET /api/agent/title", "GET /api/agent/summary":
+			body, status = `{"_tag":"AgentNotFoundError"}`, http.StatusNotFound
+		case "GET /api/permission/saved":
+			body = `{"data":[]}`
+			if tc.savedPermissions {
+				body = `{"data":[{}]}`
+			}
+		case "GET /api/skill", "GET /api/mcp":
+			body = `{"data":[]}`
+		case "GET /api/integration/opencode":
+			body = `{"data":{"id":"opencode","connections":[]}}`
+		case "POST /api/session":
+			body = `{"data":{"id":"` + sid + `","title":"Ahenk synthetic task","agent":"build","model":{"id":"` + id + `","providerID":"opencode"},"location":{"directory":"` + dir + `"},"permissions":[{"action":"*","resource":"*","effect":"deny"},{"action":"read","resource":"*","effect":"ask"}]}}`
+		case "POST " + path + "/prompt":
+			prompts++
+			var input struct {
+				ID       string `json:"id"`
+				Text     string `json:"text"`
+				Delivery string `json:"delivery"`
+				Metadata struct {
+					Agent string            `json:"agent"`
+					Model map[string]string `json:"model"`
+				} `json:"metadata"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&input); err != nil || !strings.HasPrefix(input.ID, "msg_") || input.Text != prompt ||
+				input.Delivery != "steer" || input.Metadata.Agent != "build" || input.Metadata.Model["modelID"] != id || input.Metadata.Model["providerID"] != "opencode" {
+				t.Fatalf("unexpected native admission: %+v, %v", input, err)
+			}
+			messageID = input.ID
+			body = `{}`
+		case "GET " + path + "/permission":
+			body = `{"data":[]}`
+			if tc.wantRejects != 0 && rejects == 0 {
+				body = `{"data":[{"id":"` + requestID + `","sessionID":"` + sid + `","action":"read"}]}`
+			}
+		case "POST " + path + "/permission/" + requestID + "/reply":
+			rejects++
+			var reply map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&reply); err != nil || len(reply) != 1 || reply["decision"] != "reject" {
+				t.Fatalf("unexpected permission response: %v, %v", reply, err)
+			}
+			status = http.StatusNoContent
+		case "POST " + path + "/interrupt?resume=false":
+			interrupts++
+			if r.Context().Err() != nil {
+				t.Fatal("owned session interrupt used a cancelled context")
+			}
+			body = `{"interrupted":true}`
+		case "GET " + path + "/message?limit=10":
+			if tc.wantRejects != 0 {
+				t.Fatal("waited for output despite pending permission")
+			}
+			body = `{"cursor":"ordinary-native-cursor","data":[{"type":"idle","outcome":"succeeded","time":{"created":4}},` +
+				`{"type":"assistant","agent":"build","model":{"id":"` + id + `","providerID":"opencode"},` +
+				`"content":[{"type":"reasoning","text":"not user output"},{"type":"text","text":"` + marker + `"}],` +
+				`"finish":"stop","cost":0,"tokens":{"input":755,"output":17,"reasoning":69},"time":{"created":2,"completed":3}},` +
+				`{"type":"user","id":"` + messageID + `","text":"` + prompt + `","time":{"created":1}}]}`
+			if tc.before != "" {
+				if !strings.Contains(body, tc.before) {
+					t.Fatal("case does not modify the native message history")
+				}
+				body = strings.Replace(body, tc.before, tc.after, 1)
+			}
+		default:
+			t.Fatalf("unexpected native request %s %s", r.Method, r.URL.RequestURI())
+		}
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}}
+	snapshot, err := currentOpenCodeCatalog([]byte(strings.ReplaceAll(publicFixture, "candidate", id)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var candidate openCodeCatalogModel
+	if err := json.Unmarshal([]byte(strings.ReplaceAll(localFixture, "candidate", id)), &candidate); err != nil {
+		t.Fatal(err)
+	}
+	cfg := model.ProviderConfig{ID: "opencode", Path: openCodePath, EnableSynthetic: true, ExpectedBinarySHA256: measured241, OpenCodeTransport: model.OpenCodeNativeReadAsk}
+	rows := []openCodeCatalogModel{candidate}
+	capability := snapshot.routes(rows, []model.ProviderConfig{cfg})[0]
+
+	runtime.fingerprint = measured241
+	out, err := runtime.runCurrentNative(t.Context(), snapshot, rows, capability, task, prompt)
+	wantInterrupts := 0
+	if tc.wantPrompts == 1 && tc.failure != "" {
+		wantInterrupts = 1
+	}
+	if prompts != tc.wantPrompts || rejects != tc.wantRejects || interrupts != wantInterrupts {
+		t.Fatalf("unexpected control requests: prompts=%d rejects=%d interrupts=%d", prompts, rejects, interrupts)
+	}
+	return capability, out, err
 }
 
 func TestOpenCodeNativeFaultUsesUpstreamStatusWithoutLocalWrapper(t *testing.T) {

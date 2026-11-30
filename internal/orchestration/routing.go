@@ -200,6 +200,11 @@ func (e *Engine) EvaluateAutoRoute(repoID, category string, complexity *float64,
 }
 
 func (e *Engine) evaluateAutoRoute(repoID, category string, complexity *float64, task model.Task, now time.Time, profile model.RoutingProfile, role string) (RouteDecision, *model.Capability) {
+	return e.evaluateJobRoute(model.Job{RepoID: repoID, Task: task, QualityRole: role, RoutingProfile: profile}, category, complexity, now)
+}
+
+func (e *Engine) evaluateJobRoute(job model.Job, category string, complexity *float64, now time.Time) (RouteDecision, *model.Capability) {
+	repoID, task, profile := job.RepoID, job.Task, job.RoutingProfile
 	start := time.Now()
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -298,7 +303,7 @@ func (e *Engine) evaluateAutoRoute(repoID, category string, complexity *float64,
 	if complexity != nil {
 		task.HasComplexity, task.Complexity = true, *complexity
 	}
-	job := model.Job{RepoID: repoID, Task: task, DeadlineAt: deadline, QualityRole: role, RoutingProfile: profile}
+	job.Task, job.DeadlineAt = task, deadline
 	if profile != "" && task.Decompose {
 		job.Task = planningTask(task, task.Mode == "patch" && repo.Limits.RequireIndependentReview || task.Risk == "critical")
 		job.QualityRole = "planning"

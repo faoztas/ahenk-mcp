@@ -49,7 +49,7 @@ func newOpenCodeWriteScope(work string, read, write []string) (openCodeWriteScop
 
 func runOpenCodeTrusted(ctx context.Context, dir, work string, c model.Capability, t model.Task, writePaths []string) (out execution.FixtureInput, err error) {
 	if c.Provider != "opencode" || c.Status != "available" || c.Model != openCodeNativeModel ||
-		!OpenCodeIdentityMatches(c.Model, c.Fingerprint) ||
+		c.Fingerprint != openCodeFingerprint || !OpenCodeIdentityMatches(c.Model, c.Fingerprint) ||
 		model.OpenCodeTransportID(c.OpenCodeTransport) != model.OpenCodeNativeReadAsk ||
 		c.OpenCodeAccount != model.OpenCodeAnonymous ||
 		t.ExecutionProfile != model.TrustedLocalProfile || t.Mode != "patch" || t.DataClass != "synthetic" {
@@ -91,15 +91,22 @@ func runOpenCodeTrusted(ctx context.Context, dir, work string, c model.Capabilit
 		]
 	}`, openCodeWriterSteps)
 	id := strings.TrimPrefix(c.Model, "opencode/")
-	err = withOpenCodeWorkspace(ctx, dir, work, config, nil, func(runtime openCodeRuntime) error {
+	catalog, digest, err := legacyAdmission(ctx, c)
+	if err != nil {
+		return out, err
+	}
+	err = withOpenCodeWorkspace(ctx, dir, work, config, catalog, func(runtime openCodeRuntime) error {
 		models, err := runtime.catalog(ctx)
 		if err != nil {
 			return err
 		}
-		if !openCodeFreeModels(models)[id] {
+		if !legacyLocalMatches(models, id) {
 			return model.Error("ZERO_COST_UNVERIFIED", "OpenCode trusted-local model has no unique, explicit zero price")
 		}
 		out, err = runtime.runNativeSession(ctx, models, id, prompt, &scope)
+		if err == nil {
+			runtime.bindNativeCost(c, t, digest, out.OpenCode)
+		}
 		return err
 	})
 	return out, err

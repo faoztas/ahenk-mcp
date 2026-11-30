@@ -1,6 +1,6 @@
 # Public beta acceptance
 
-The release candidate is `0.3.0-beta.1` for Intel macOS. This record separates current live evidence, prior live evidence, and offline tests.
+This record covers the initial `0.3.0-beta.1` Intel macOS acceptance in November 2026. For subsequent host pilots and the integrated release gate, see the [goal ledger](../goal-status.md).
 
 ## Live synthetic coding
 

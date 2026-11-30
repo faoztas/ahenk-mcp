@@ -34,8 +34,8 @@ func TestDelegateTaskInput_OnlyTask(t *testing.T) {
 	if len(sub.Task.AllowedPaths) != 1 || sub.Task.AllowedPaths[0] != "." {
 		t.Fatalf("expected default allowed_paths ['.'], got %+v", sub.Task.AllowedPaths)
 	}
-	if sub.Task.Mode != "patch" {
-		t.Fatalf("expected default mode 'patch', got %q", sub.Task.Mode)
+	if sub.Task.Mode != "patch" || !sub.ObjectiveOnly {
+		t.Fatalf("expected the legacy mode default with objective-only disclosure, got %q", sub.Task.Mode)
 	}
 	if sub.Task.DataClass != "synthetic" {
 		t.Fatalf("expected default data_class 'synthetic', got %q", sub.Task.DataClass)

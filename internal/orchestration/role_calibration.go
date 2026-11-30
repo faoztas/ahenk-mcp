@@ -67,8 +67,7 @@ func (e *Engine) routeQuality(c model.Capability, role string, now time.Time) mo
 				a.FinishedAt == nil || a.FinishedAt.After(now) {
 				continue
 			}
-			if a.Provider == "opencode" && openCodeRoute(a.Model, a.OpenCodeAccount, a.OpenCodeTransport, a.OpenCodeEndpoint) !=
-				openCodeRoute(c.Model, c.OpenCodeAccount, c.OpenCodeTransport, c.OpenCodeEndpoint) {
+			if a.Provider == "opencode" && !openCodeReceiptMatches(a, c) {
 				continue
 			}
 			return model.QualityEvidence{Role: role, Tier: 1, Source: "LIVE_DETERMINISTIC_ROLE_CALIBRATION", EvidenceSHA256: j.Result.RoleCalibration.ResponseSHA256}

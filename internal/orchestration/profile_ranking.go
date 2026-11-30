@@ -176,7 +176,9 @@ func (e *Engine) profileCost(c model.Capability, t model.Task, now time.Time) st
 		slices.Contains([]string{"", "restricted", "analysis"}, t.ExecutionProfile) {
 		return "free"
 	}
-	if cost.Status != "CATALOG_PREFLIGHT_REQUIRED" && !verifiedFreeReceipt(cost) {
+	currentCatalog := cost.Status == "ZERO_PRICE_CATALOG" && cost.Documented == "VERIFIED" &&
+		(cost.RuntimeVerified == "UNKNOWN" || cost.RuntimeVerified == "VERIFIED")
+	if cost.Status != "CATALOG_PREFLIGHT_REQUIRED" && !currentCatalog {
 		return "unknown"
 	}
 	scope := t.AttemptScope()
@@ -189,8 +191,14 @@ func (e *Engine) profileCost(c model.Capability, t model.Task, now time.Time) st
 				a.FinishedAt == nil || a.FinishedAt.After(now) || now.Sub(*a.FinishedAt) >= 24*time.Hour {
 				continue
 			}
-			if a.Provider != c.Provider || a.Model != c.Model || a.Fingerprint != c.Fingerprint ||
-				a.OpenCodeAccount != c.OpenCodeAccount || model.OpenCodeTransportID(a.OpenCodeTransport) != model.OpenCodeTransportID(c.OpenCodeTransport) || a.OpenCodeEndpoint != c.OpenCodeEndpoint || !verifiedFreeReceipt(a.Cost) {
+			if !openCodeReceiptMatches(a, c) || a.OpenCodeAccount != c.OpenCodeAccount ||
+				a.OpenCodeEndpoint != c.OpenCodeEndpoint || !verifiedFreeReceipt(a.Cost) {
+				continue
+			}
+			if c.OpenCodeCatalogSHA256 != "" {
+				if openCodeObservedCost(c, t, a.OpenCode) != nil {
+					return "free"
+				}
 				continue
 			}
 			if ev := a.OpenCode; ev != nil && ev.TerminalVerified && ev.GuardVerified && ev.Model == c.Model && ev.ReportedCost != nil && *ev.ReportedCost == 0 {

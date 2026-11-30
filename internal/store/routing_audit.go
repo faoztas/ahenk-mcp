@@ -4,6 +4,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"time"
 
@@ -128,11 +129,11 @@ func (s *Store) GetQuotaStates() ([]ProviderQuotaState, error) {
 
 // RecordRoutingAudit records the original routing decision for a job attempt.
 func (s *Store) RecordRoutingAudit(audit JobRoutingAudit) error {
-	return insertRoutingAuditTx(s.db, audit)
+	return insertRoutingAuditTx(context.Background(), s.db, audit)
 }
 
-func insertRoutingAuditTx(db interface {
-	Exec(string, ...any) (sql.Result, error)
+func insertRoutingAuditTx(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }, audit JobRoutingAudit) error {
 	now := time.Now().UTC()
 	if audit.CreatedAt.IsZero() {
@@ -147,7 +148,7 @@ func insertRoutingAuditTx(db interface {
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(job_id, attempt_number) DO NOTHING;`
 
-	_, err := db.Exec(query,
+	_, err := db.ExecContext(ctx, query,
 		audit.JobID,
 		audit.TaskCategory,
 		audit.AttemptNumber,

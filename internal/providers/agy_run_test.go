@@ -84,6 +84,18 @@ exit 0`
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			out, err := runAGYStream(ctx, cmd, modelID, AGYPolicy{Root: root, Agent: agyRestrictedAgent, Profile: "restricted"}, "fixture-marker", ev)
+			request := agyRequest{Task: model.Task{Objective: "fixture-marker", Mode: "read_only", DataClass: "synthetic", AllowedPaths: []string{"not-in-prompt.txt"}}}
+			observed := request.observedInput(out.promptWritten)
+			if ev.PromptSent {
+				logical := request.Task
+				logical.AllowedPaths = nil // The restricted worker only receives the scoped file map.
+				want := model.DigestWorkerInput(logical, nil, nil, nil)
+				if observed == nil || *observed != want {
+					t.Fatal("sent AGY input absent or includes unsent context")
+				}
+			} else if observed != nil {
+				t.Fatal("observed input before the AGY prompt gate")
+			}
 			if tc.fault == "" {
 				if ev.NativeFinishObserved != (tc.terminal == "native_finish") {
 					t.Fatalf("unexpected native finish evidence: %+v", ev)

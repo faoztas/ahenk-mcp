@@ -9,9 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -44,7 +42,7 @@ func TestClaudeCLIArgs(t *testing.T) {
 	if !strings.Contains(joined, "--output-format json") {
 		t.Errorf("output-format flag missing: %s", joined)
 	}
-	if slices.Contains(args, "-p") || strings.Contains(joined, "Refactor parsing logic") {
+	if !slices.Contains(args, "--print") || strings.Contains(joined, "Refactor parsing logic") {
 		t.Errorf("prompt should not be passed in CLI args (use stdin instead): %s", joined)
 	}
 
@@ -82,6 +80,8 @@ func TestRunClaudeCLI_Success(t *testing.T) {
 	tempDir := t.TempDir()
 	mockBin := filepath.Join(tempDir, "mock_claude")
 	script := `#!/bin/sh
+case " $* " in *" --print "*) ;; *) exit 2 ;; esac
+[ "$(cat)" = "Refactor parsing logic" ] || exit 3
 cat << 'EOF'
 {
   "session_id": "sess-claude-999",
@@ -116,8 +116,8 @@ exit 0
 	if res.InputTokens != 310 || res.OutputTokens != 95 {
 		t.Errorf("unexpected tokens: %d in / %d out (expected 310/95)", res.InputTokens, res.OutputTokens)
 	}
-	if res.Evidence.SessionSHA256 != "sess-claude-999" {
-		t.Errorf("expected session sess-claude-999, got %s", res.Evidence.SessionSHA256)
+	if res.Evidence.SessionSHA256 != model.Hash([]byte("sess-claude-999")) {
+		t.Error("worker evidence must contain the session digest")
 	}
 	if res.Evidence.InputTokens != 310 || res.Evidence.OutputTokens != 95 {
 		t.Errorf("unexpected evidence tokens: %d in / %d out", res.Evidence.InputTokens, res.Evidence.OutputTokens)
@@ -260,7 +260,7 @@ func TestRunClaudeCLI_ProcessGroupTermination_NoOrphans(t *testing.T) {
 
 	// Script spawns a background grandchild sleep and records its PID
 	script := `#!/bin/sh
-trap 'exit 0' TERM
+trap 'wait; exit 0' TERM
 sleep 60 &
 echo $! > "` + childPidFile + `"
 while true; do
@@ -271,35 +271,10 @@ done
 		t.Fatalf("failed to write mock binary: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-
-	start := time.Now()
-	_, err := RunClaudeCLI(ctx, tempDir, "claude-3-7-sonnet", "Stalled task", SandboxModeWorkspaceWrite, mockBin)
-	elapsed := time.Since(start)
-
-	if err == nil {
-		t.Fatal("expected timeout error, got nil")
-	}
-	if elapsed > 4*time.Second {
-		t.Errorf("cleanup took too long: %v (expected <= 4s)", elapsed)
-	}
-
-	// Verify child process was killed and no orphan remains
-	pidBytes, readErr := os.ReadFile(childPidFile)
-	if readErr == nil {
-		childPidStr := strings.TrimSpace(string(pidBytes))
-		if childPid, parseErr := strconv.Atoi(childPidStr); parseErr == nil && childPid > 0 {
-			// Give OS a moment to reap
-			time.Sleep(100 * time.Millisecond)
-			killErr := syscall.Kill(childPid, 0)
-			if killErr == nil {
-				// Clean up manually if test failed to avoid leaving rogue sleep
-				_ = syscall.Kill(childPid, syscall.SIGKILL)
-				t.Fatalf("orphan child process %d is still alive", childPid)
-			}
-		}
-	}
+	cancelStartedCLI(t, childPidFile, func(ctx context.Context) error {
+		_, err := RunClaudeCLI(ctx, tempDir, "claude-3-7-sonnet", "Stalled task", SandboxModeWorkspaceWrite, mockBin)
+		return err
+	})
 }
 
 func TestRunClaudeCLI_SandboxFlagInvocation(t *testing.T) {
@@ -597,8 +572,8 @@ exit 1
 	if !errors.As(err, &fault) || fault.Code != "EXECUTION_FAILED" {
 		t.Fatalf("expected EXECUTION_FAILED fault, got %v", err)
 	}
-	if !strings.Contains(fault.Message, "tool execution rejected by policy") {
-		t.Fatalf("expected parsed result message in fault, got %q", fault.Message)
+	if strings.Contains(fault.Message, "tool execution rejected by policy") {
+		t.Fatalf("unexpected raw result message in fault, got %q", fault.Message)
 	}
 }
 

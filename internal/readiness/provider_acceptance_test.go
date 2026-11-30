@@ -145,6 +145,10 @@ func TestProviderAcceptanceRequiresBoundWorkerAndCheck(t *testing.T) {
 		}},
 		{"nonzero worker exit code", func(r *ProviderAcceptanceRow) { r.ExitCode = 1 }},
 		{"exact account email leakage", func(r *ProviderAcceptanceRow) { r.Account = "user@example.com" }},
+		{"observed account email leakage", func(r *ProviderAcceptanceRow) { r.ObservedRoute = &model.CostRoute{Account: "fixture@example.invalid"} }},
+		{"observed endpoint leakage", func(r *ProviderAcceptanceRow) {
+			r.ObservedRoute = &model.CostRoute{Endpoint: "sk-fixture-only-abcdefghijklmnopqrstuv"}
+		}},
 		{"personal data in notes", func(r *ProviderAcceptanceRow) { r.Notes = "personal_data" }},
 		{"invalid quota state", func(r *ProviderAcceptanceRow) { r.QuotaState = "BOGUS" }},
 		{"out-of-range quota remaining", func(r *ProviderAcceptanceRow) {

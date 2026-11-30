@@ -58,6 +58,10 @@ type codexBarRecord struct {
 }
 
 func (q Quota) At(now time.Time) Quota {
+	if q.ResetAt != nil && q.WindowMinutes > 0 && !q.ObservedAt.IsZero() &&
+		q.ResetAt.Sub(q.ObservedAt).Minutes() > float64(q.WindowMinutes) {
+		q.State, q.Remaining, q.ResetAt = "UNKNOWN", nil, nil
+	}
 	if q.Remaining != nil && (q.ObservedAt.IsZero() || q.ObservedAt.After(now) || now.Sub(q.ObservedAt) > quotaMaxAge ||
 		q.ResetAt != nil && !q.ResetAt.After(now)) {
 		q.State, q.Remaining = "STALE", nil
@@ -202,6 +206,14 @@ func decodeCodexBar(r io.Reader, requested, requestedSource, expectedAccount str
 		known := requestedSource != "" || namedKnown != nil || w.UsageKnown != nil ||
 			row.Source == "cli" || (requested == "codex" && row.Source == "oauth")
 		known = known && (namedKnown == nil || *namedKnown) && (w.UsageKnown == nil || *w.UsageKnown)
+		if id == "codex" {
+			switch bucket {
+			case BarCodexBurst:
+				known = known && w.Minutes == 300
+			case BarCodexWeekly:
+				known = known && w.Minutes == 10080
+			}
+		}
 		if id == "claude" {
 			minutes := 300
 			if bucket == "secondary" {
@@ -235,9 +247,10 @@ func decodeCodexBar(r io.Reader, requested, requestedSource, expectedAccount str
 			}
 			seen[bucket] = true
 			bar, family, minutes := agyBucket(bucket)
-			if minutes > 0 && extra.Window.Minutes > 0 && minutes != extra.Window.Minutes &&
-				!(Quota{Bucket: bar, Family: family, WindowMinutes: extra.Window.Minutes}).IsAGYLongWindow(family) {
-				family = ""
+			if minutes > 0 && minutes != extra.Window.Minutes &&
+				(extra.Window.Minutes == 0 || !(Quota{Bucket: bar, Family: family, WindowMinutes: extra.Window.Minutes}).IsAGYLongWindow(family)) {
+				// A conflicting duration cannot supply a balance or a retry deadline.
+				extra.Window.UsedPercent, extra.Window.ResetsAt, family = nil, nil, ""
 			}
 			add(bar, family, extra.Window, extra.UsageKnown)
 		}

@@ -44,6 +44,7 @@ var benchmarkRoles = []string{
 	"debugging",
 	"code_review",
 	"planning",
+	"reasoning",
 }
 
 type BenchmarkSuite struct {
@@ -145,6 +146,9 @@ type BenchmarkProbeEvidence struct {
 }
 
 type BenchmarkAttempt struct {
+	WorkerAttempt      int                           `json:"worker_attempt,omitempty"`
+	ObservedAGYProfile *model.ScopedExecutionProfile `json:"observed_agy_profile,omitempty"`
+	ObservedInput      *model.WorkerInputDigest      `json:"observed_input,omitempty"`
 	// ObservedRoute records worker identity and effective scope independently of any pricing receipt.
 	ObservedRoute      *model.CostRoute        `json:"observed_route,omitempty"`
 	ProbeEvidence      *BenchmarkProbeEvidence `json:"probe_evidence,omitempty"`
@@ -761,7 +765,7 @@ func validateAcceptanceRubric(role string, rubric BenchmarkAcceptanceRubric) err
 		return errors.New("acceptance_rubric.rubric_version is required")
 	}
 	switch role {
-	case "coding", "debugging":
+	case "coding", "debugging", "reasoning":
 		if !model.ValidGoCheck(rubric.GoCheck) {
 			return fmt.Errorf("role %s requires a valid Go test check name, got %q", role, rubric.GoCheck)
 		}
@@ -838,7 +842,7 @@ func verifyAttemptOutcome(run BenchmarkCaseRun, a BenchmarkAttempt, prior []Benc
 		return false, nil
 	}
 	switch run.Role {
-	case "coding", "debugging":
+	case "coding", "debugging", "reasoning":
 		cr := a.Verification.CheckResult
 		if cr == nil || cr.Test != run.AcceptanceRubric.GoCheck || cr.Status != "PASSED" || cr.ExitStatus != 0 {
 			return false, nil

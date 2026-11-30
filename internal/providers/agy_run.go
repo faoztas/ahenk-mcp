@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -96,9 +97,22 @@ type agyRequest struct {
 	Deadline    time.Time
 }
 
+// Restricted AGY input contains the file map but no separate path list.
+// Only a completed write of the single task prompt establishes this observation.
+func (r agyRequest) observedInput(promptWritten bool) *model.WorkerInputDigest {
+	t := r.Task
+	if !promptWritten || t.Mode != "read_only" || t.DataClass != "synthetic" || t.FollowUp != "" || t.NativeChild || r.Worktree != "" {
+		return nil
+	}
+	t.AllowedPaths = slices.Sorted(maps.Keys(r.Files))
+	digest := model.DigestWorkerInput(t, r.Files, nil, r.Handoffs)
+	return &digest
+}
+
 type agyReply struct {
-	Output execution.FixtureInput
-	Fault  *model.Fault
+	ObservedInput *model.WorkerInputDigest `json:"observed_input,omitempty"`
+	Output        execution.FixtureInput
+	Fault         *model.Fault
 }
 
 func runAGY(ctx context.Context, dir string, config model.ProviderConfig, t model.Task, files map[string]string, handoffs []model.Handoff) (execution.FixtureInput, error) {
@@ -114,8 +128,11 @@ func superviseAGY(ctx context.Context, dir string, request agyRequest) (executio
 	request.Deadline = deadline
 	request.WeeklyFloor = request.Task.AGYWeeklyFloor
 	err := execution.RunSupervised(ctx, dir, "_supervise_agy", vendorUsageEnv(nil, dir), request, &reply)
-	if err == nil && reply.Fault != nil {
-		err = reply.Fault
+	if err == nil {
+		reply.Output.ObservedInput = reply.ObservedInput
+		if reply.Fault != nil {
+			err = reply.Fault
+		}
 	}
 	return reply.Output, err
 }
@@ -139,7 +156,7 @@ func SuperviseAGY() error {
 				fault = model.Error("AGY_WORKER_ERROR", "AGY worker could not complete its attempt")
 			}
 		}
-		return agyReply{Output: out, Fault: fault}, nil
+		return agyReply{Output: out, Fault: fault, ObservedInput: out.ObservedInput}, nil
 	})
 }
 
@@ -310,6 +327,7 @@ func runAGYAttemptWithUsage(ctx context.Context, req agyRequest, usage func(cont
 		followUp = []string{t.FollowUp}
 	}
 	resultData, err := runAGYStream(ctx, cmd, req.Config.Model, policy, instruction+"\n"+string(prompt), out.AGY, followUp...)
+	out.ObservedInput = req.observedInput(resultData.promptWritten)
 	if err != nil {
 		return out, err
 	}
@@ -392,7 +410,7 @@ func agyWeeklyReserve(rows []Quota, family string, floor float64) *model.AGYRese
 	}
 	for _, q := range rows {
 		if q.IsAGYLongWindow(family) && q.Remaining != nil && *q.Remaining <= floor {
-			return &model.AGYReserveEvidence{Bucket: q.Bucket, Remaining: *q.Remaining, ResetAt: q.ResetAt, ObservedAt: q.ObservedAt}
+			return &model.AGYReserveEvidence{Bucket: q.Bucket, WindowMinutes: q.WindowMinutes, Remaining: *q.Remaining, ResetAt: q.ResetAt, ObservedAt: q.ObservedAt}
 		}
 	}
 	return nil
@@ -499,6 +517,7 @@ func runAGYStream(ctx context.Context, cmd *exec.Cmd, modelID string, policy AGY
 	}()
 	var stream agyStreamState
 	var transcriptSize, sentTurns, completedTurns int
+	defer func() { result.promptWritten = sentTurns > 0 }()
 	send := func() error {
 		if evidence.Cost == nil || evidence.Cost.Status != "DOCUMENTED_COST_PROTECTION" || evidence.Cost.Documented != "VERIFIED" {
 			return model.Error("ZERO_COST_UNVERIFIED", "AGY subscription-only preflight did not pass")

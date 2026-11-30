@@ -86,6 +86,46 @@ func TestAGYFiveDayReserveReconstruction(t *testing.T) {
 	}
 }
 
+func TestHistoricalAGYReserveValidatesNativeWindow(t *testing.T) {
+	now := capacityClock
+	for _, tc := range []struct {
+		name, bucket, binding string
+		minutes               int
+		horizon               time.Duration
+		remaining             float64
+		want                  bool
+	}{
+		{"native five day", "3p-weekly", "bound", 7200, 120 * time.Hour, 12, true},
+		{"legacy named", providers.BarAgyOpus, "bound", 0, time.Hour, 12, true},
+		{"months away", "3p-weekly", "bound", 7200, 60 * 24 * time.Hour, 12, false},
+		{"past five days", "3p-weekly", "bound", 0, 121 * time.Hour, 12, false},
+		{"observer seven day alias is not a native duration", "3p-weekly", "bound", 10080, time.Hour, 12, false},
+		{"short window", "3p-5h", "bound", 300, time.Hour, 12, false},
+		{"unknown account", "3p-weekly", "", 7200, time.Hour, 12, false},
+		{"malformed account", "3p-weekly", "invalid", 7200, time.Hour, 12, false},
+		{"invalid balance", "3p-weekly", "bound", 7200, time.Hour, -2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, j := profileFixture(now)
+			e.cfg.CodexBarAccountSHA256["agy"] = model.Hash([]byte("bound"))
+			account := tc.binding
+			if account == "bound" {
+				account = e.cfg.CodexBarAccountSHA256["agy"]
+			}
+			if account == "invalid" {
+				e.cfg.CodexBarAccountSHA256["agy"] = account
+			}
+			reset := now.Add(tc.horizon)
+			ev := model.AGYReserveEvidence{Bucket: tc.bucket, WindowMinutes: tc.minutes, ResetAt: &reset, ObservedAt: now, Remaining: tc.remaining}
+			e.jobs = map[string]model.Job{"native": {Attempts: []model.Attempt{{Provider: "agy", Model: "claude-fixture", AGY: &model.AGYRunEvidence{WeeklyReserve: &ev, ReserveAccountSHA256: account}}}}}
+			r := e.agyReserve(j, "claude_gpt", now, time.Minute, providers.Quota{}, true)
+			if (r.weekly.Remaining != nil) != tc.want || (r.reason == reserveReason) != tc.want || (r.weekly.ResetAt != nil) != tc.want {
+				t.Fatal("unexpected historical reserve", r.weekly, r.reason)
+			}
+		})
+	}
+}
+
 func TestAGYReserveBindingAcrossRestart(t *testing.T) {
 	for _, previous := range []string{"previous", "current", "", "legacy-configured"} {
 		t.Run("binding-"+previous, func(t *testing.T) {
@@ -596,6 +636,7 @@ func TestLegacyOpenCodeModelPrefixMatching(t *testing.T) {
 		}
 		s := identitySubmission(t)
 		old := s
+		old.ObjectiveOnly = false // Pre-provenance digest.
 		old.PreferredProvider = "opencode"
 		old.PreferredModel = name
 		old.TargetEffort = "low"

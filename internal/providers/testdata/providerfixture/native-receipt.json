@@ -1,0 +1,65 @@
+{
+  "Candidate": {
+    "opencode_endpoint": "https://opencode.ai/inference/openai/v1",
+    "quality_evidence": [
+      {
+        "role": "inference",
+        "tier": 1,
+        "source": "SCOPED_ROUTE_PREFLIGHT"
+      }
+    ],
+    "opencode_account": "ANONYMOUS",
+    "opencode_transport": "native_read_ask",
+    "opencode_catalog_sha256": "59fa6fba02b28055ca82a4366502e8acdbdb9b566769d708c43b41c07f7ccfac",
+    "cost": {
+      "documented_cost_protection": "VERIFIED",
+      "runtime_cost_protection_verified": "UNKNOWN",
+      "policy": "FREE_ONLY",
+      "status": "ZERO_PRICE_CATALOG",
+      "account": "ANONYMOUS"
+    },
+    "provider": "opencode",
+    "model": "opencode/big-pickle",
+    "status": "available",
+    "reason": "SYNTHETIC_READ_ONLY_CURRENT_CATALOG",
+    "execution_mode": "tool_free",
+    "fingerprint": "01a3c90a9de90d2d350e6f618e392d63a234bc2edc482062f1581fbf3ab03b53",
+    "speed": "fast"
+  },
+  "Output": {
+    "opencode": {
+      "cost": {
+        "verified_route": {
+          "opencode_catalog_sha256": "59fa6fba02b28055ca82a4366502e8acdbdb9b566769d708c43b41c07f7ccfac",
+          "provider": "opencode",
+          "model": "opencode/big-pickle",
+          "fingerprint": "01a3c90a9de90d2d350e6f618e392d63a234bc2edc482062f1581fbf3ab03b53",
+          "adapter": "tool_free",
+          "transport": "native_read_ask",
+          "endpoint": "https://opencode.ai/inference/openai/v1",
+          "account": "ANONYMOUS",
+          "scope": {
+            "mode": "read_only",
+            "execution_profile": "analysis",
+            "data_class": "synthetic"
+          }
+        },
+        "documented_cost_protection": "VERIFIED",
+        "runtime_cost_protection_verified": "VERIFIED",
+        "policy": "FREE_ONLY",
+        "status": "ZERO_PRICE_CATALOG",
+        "account": "ANONYMOUS"
+      },
+      "model": "opencode/big-pickle",
+      "prompt_sent": true,
+      "guard_verified": true,
+      "terminal_verified": true,
+      "native_finish": "stop",
+      "input_tokens": 755,
+      "output_tokens": 17,
+      "reasoning_tokens": 69,
+      "reported_cost": 0
+    },
+    "summary": "verified marker"
+  }
+}

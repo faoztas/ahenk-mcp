@@ -40,12 +40,12 @@ func (e *Engine) lastWorkerResults(c model.Capability) (success, failure time.Ti
 		for _, a := range j.Attempts {
 			if a.FinishedAt == nil || a.Provider != c.Provider || a.Model != c.Model ||
 				c.Fingerprint != "" && a.Fingerprint != c.Fingerprint ||
-				c.Provider == "opencode" && !OpenCodeGateApplies("model", a.Model, a.OpenCodeAccount, a.OpenCodeTransport, c) {
+				c.Provider == "opencode" && !openCodeReceiptMatches(a, c) {
 				continue
 			}
 			if (a.Code == "" || a.Code == "CHECKPOINT_READY") && a.FinishedAt.After(success) &&
 				(a.Provider == "agy" && a.AGY != nil && a.AGY.TerminalVerified ||
-					a.Provider == "opencode" && a.OpenCode != nil && a.OpenCode.TerminalVerified ||
+					a.Provider == "opencode" && a.OpenCode != nil && a.OpenCode.TerminalVerified && (c.OpenCodeCatalogSHA256 == "" || OpenCodeVerifiedSuccess(a)) ||
 					a.Provider == "codex" && a.Codex != nil && a.Codex.TerminalVerified ||
 					a.Provider == "claude" && a.Claude != nil && a.Claude.TerminalVerified) {
 				success = *a.FinishedAt
@@ -120,7 +120,7 @@ func (e *Engine) capacitySnapshot(now time.Time, repoID string) CapacitySnapshot
 			out.AGY = append(out.AGY, q)
 		}
 	}
-	for _, c := range e.reg.Candidates {
+	for _, c := range e.candidatesLocked() {
 		if c.Provider != "opencode" || c.Mode == "fixture" {
 			continue
 		}
@@ -132,7 +132,7 @@ func (e *Engine) capacitySnapshot(now time.Time, repoID string) CapacitySnapshot
 		q.Bucket, q.Quality, q.Cost = "anonymous_free", c.Quality, c.Cost
 		success, failure, code := e.lastWorkerResults(c)
 		confidence := "live_attempt"
-		if inventory := e.cfg.ModelAudit; inventory != nil && inventory.ObservedAt.After(success) &&
+		if inventory := e.cfg.ModelAudit; inventory != nil && c.OpenCodeCatalogSHA256 == "" && inventory.ObservedAt.After(success) &&
 			!inventory.ObservedAt.After(now) && slices.ContainsFunc(inventory.Models, func(row model.ModelAudit) bool {
 			return row.Provider == c.Provider && row.Model == c.Model && row.Binary == c.Fingerprint &&
 				row.Actual == c.Model && row.Inference == "PASS" && row.Terminal && row.RuntimeCost == "ZERO_REPORTED"
@@ -160,7 +160,7 @@ func (e *Engine) capacitySnapshot(now time.Time, repoID string) CapacitySnapshot
 			q.ObservedAt, q.Confidence, q.RetrySource = gate.observed, "provider_evidence", gate.source
 		case success.After(failure) && !success.After(now) && now.Sub(success) <= 24*time.Hour:
 			q.State, q.ObservedAt, q.Confidence = "HEALTHY", success, confidence
-		case c.AuditValidUntil != nil && failure.IsZero():
+		case c.AuditValidUntil != nil && c.OpenCodeCatalogSHA256 == "" && failure.IsZero():
 			q.State, q.ObservedAt, q.Confidence = "HEALTHY", c.AuditValidUntil.Add(-24*time.Hour), "live_inference_audit"
 		default:
 			q.Reason, q.Confidence = "PREFLIGHT_REQUIRED", "unverified"
@@ -296,7 +296,7 @@ func (e *Engine) RepoAdmission(repoID string) *model.RepoAdmissionReport {
 	}
 	probe := model.Task{Mode: "read_only", DataClass: model.PrivateSourceData, WorkspaceMode: "head_only"}
 	hasReadRoute := false
-	for _, c := range e.reg.Candidates {
+	for _, c := range e.candidatesLocked() {
 		if !repoAllowsProvider(repo, c.Provider) || c.Status != "available" {
 			continue
 		}
@@ -334,6 +334,9 @@ func (e *Engine) RepoAdmission(repoID string) *model.RepoAdmissionReport {
 }
 
 func (e *Engine) previewRoute(j model.Job, now time.Time) []model.Decision {
+	if j.ID != "" {
+		j.Task = workerTask(j)
+	}
 	if j.Task.Mode == "" {
 		j.Task = model.Task{Mode: "read_only", DataClass: "synthetic", TaskClass: "utility"}
 		if p := e.cfg.Repositories[j.RepoID].PrivateSource; p != nil {
@@ -401,7 +404,7 @@ func (e *Engine) capacityWarnings(id string, routes []model.Decision, consequenc
 	}
 	five := controllerWindow(e.quotas["codex"], 300, now)
 	weekly := controllerWindow(e.quotas["codex"], weeklyMinutes, now)
-	var next *time.Time
+	var retryAt *time.Time
 	for _, q := range []providers.Quota{five, weekly} {
 		w := model.CapacityWarning{Provider: "codex", Bucket: q.Bucket, ObservedAt: timePointer(q.ObservedAt), ResetAt: q.ResetAt, Remaining: q.Remaining}
 		switch state := quotaState(q, policy); state {
@@ -412,7 +415,7 @@ func (e *Engine) capacityWarnings(id string, routes []model.Decision, consequenc
 		case "EXHAUSTED":
 			w.Code, w.Severity = "CODEX_CONTROLLER_EXHAUSTED", "critical"
 			w.Message, w.NextAction = "The observed Codex controller window is exhausted.", "Wait for a verified reset. Already accepted jobs may continue."
-			next = earlierReset(next, q.ResetAt, now)
+			retryAt = earlierReset(retryAt, q.ResetAt, now)
 		case "UNKNOWN", "STALE":
 			w.Code, w.Severity, w.Remaining = "CAPACITY_UNVERIFIED", "info", nil
 			if q.AccountMatch != "MATCHED" {
@@ -454,7 +457,7 @@ func (e *Engine) capacityWarnings(id string, routes []model.Decision, consequenc
 			agyEligible = agyEligible || d.Provider == "agy"
 		}
 		if d.Reason != "AGY_FAMILY_IN_FLIGHT" && d.Reason != "OPENCODE_MODEL_IN_FLIGHT" {
-			next = earlierReset(next, d.RetryAt, now)
+			retryAt = earlierReset(retryAt, d.RetryAt, now)
 		}
 	}
 	for _, d := range routes {
@@ -551,20 +554,24 @@ func (e *Engine) capacityWarnings(id string, routes []model.Decision, consequenc
 	}
 	if fiveExhausted && !openEligible && openRelevant && !waiting {
 		appendWarning(model.CapacityWarning{Code: "CODEX_5H_EXHAUSTED_OPENCODE_UNAVAILABLE", Severity: "critical", Provider: "codex",
-			Bucket: five.Bucket, ObservedAt: timePointer(five.ObservedAt), Remaining: five.Remaining, ResetAt: next, AGYState: agyState, OpenCodeState: openState,
+			Bucket: five.Bucket, ObservedAt: timePointer(five.ObservedAt), Remaining: five.Remaining, ResetAt: five.ResetAt, RetryAt: retryAt, AGYState: agyState, OpenCodeState: openState,
 			Message:    "The Codex five-hour window is exhausted and OpenCode Free has no eligible route.",
 			NextAction: "Wait for a verified reset. Already accepted AGY work may continue under its own policy."})
 	}
 	if !canOffload && !waiting && external {
 		switch {
 		case controllerUsable:
-			appendWarning(model.CapacityWarning{Code: "CODEX_ONLY_WARNING", Severity: "warning", Provider: "codex", ResetAt: next,
+			appendWarning(model.CapacityWarning{Code: "CODEX_ONLY_WARNING", Severity: "warning", Provider: "codex", ResetAt: five.ResetAt, RetryAt: retryAt,
 				ObservedAt: timePointer(five.ObservedAt), Remaining: five.Remaining, Bucket: five.Bucket, AGYState: agyState, OpenCodeState: openState,
 				Message:    "No eligible external worker is currently available. Continuing in Codex App will consume Codex quota.",
 				NextAction: "Inspect the external route reasons or wait for the next verified recovery."})
 		case exhausted:
-			appendWarning(model.CapacityWarning{Code: "ALL_ELIGIBLE_CAPACITY_BLOCKED", Severity: "critical", ResetAt: next,
-				ObservedAt: timePointer(five.ObservedAt), Remaining: five.Remaining, Bucket: five.Bucket, AGYState: agyState, OpenCodeState: openState,
+			blocked := five
+			if !fiveExhausted {
+				blocked = weekly
+			}
+			appendWarning(model.CapacityWarning{Code: "ALL_ELIGIBLE_CAPACITY_BLOCKED", Severity: "critical", ResetAt: blocked.ResetAt, RetryAt: retryAt,
+				ObservedAt: timePointer(blocked.ObservedAt), Remaining: blocked.Remaining, Bucket: blocked.Bucket, AGYState: agyState, OpenCodeState: openState,
 				Message:    "The controller is exhausted and no eligible external worker is available.",
 				NextAction: "Wait for the earliest verified recovery or inspect the blocked route reasons."})
 		}

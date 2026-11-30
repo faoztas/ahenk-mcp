@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"os"
 	"reflect"
 	"slices"
 	"strconv"
@@ -17,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/faoztas/ahenk-mcp/internal/execution"
+	"github.com/faoztas/ahenk-mcp/internal/ipc"
 	"github.com/faoztas/ahenk-mcp/internal/model"
 	"github.com/faoztas/ahenk-mcp/internal/orchestration"
 	"github.com/faoztas/ahenk-mcp/internal/providers"
@@ -29,6 +29,13 @@ import (
 type jobID struct {
 	JobID string `json:"job_id"`
 }
+type diagnosticJobID struct {
+	JobID  string `json:"job_id"`
+	RepoID string `json:"repo_id,omitempty"`
+}
+
+func (in diagnosticJobID) visible(j model.Job) bool { return in.RepoID == "" || j.RepoID == in.RepoID }
+
 type resumeInput struct {
 	JobID     string `json:"job_id"`
 	RequestID string `json:"request_id"`
@@ -46,22 +53,17 @@ type resultInput struct {
 	Cursor     string `json:"cursor,omitempty"`
 }
 type capabilitiesInput struct {
-	RepoID       string `json:"repo_id,omitempty"`
-	Provider     string `json:"provider,omitempty"`
-	IncludeQuota bool   `json:"include_quota,omitempty"`
-	Cursor       string `json:"cursor,omitempty"`
+	RefreshCatalog bool   `json:"refresh_catalog,omitempty"`
+	RepoID         string `json:"repo_id,omitempty"`
+	Provider       string `json:"provider,omitempty"`
+	IncludeQuota   bool   `json:"include_quota,omitempty"`
+	Cursor         string `json:"cursor,omitempty"`
 }
 type emptyInput struct{}
 type response map[string]any
 
 func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "ahenk", Version: model.Version}, nil)
-	knownModel := func(provider, name string) bool {
-		return slices.ContainsFunc(r.Candidates, func(c model.Capability) bool {
-			return c.Status == "available" && c.Model == name &&
-				(provider == "" || orchestration.NormalizeProvider(c.Provider) == orchestration.NormalizeProvider(provider))
-		})
-	}
 	jobResponse := func(j model.Job) response {
 		out := status(j)
 		if j.ID == "" {
@@ -125,8 +127,9 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 	}
 
 	handleDelegateTask := func(ctx context.Context, in model.DelegateTaskInput) (response, error) {
-		effectiveMaxDepth := providers.EffectiveMaxDepth(os.Environ(), in.MaxDepth)
-		if err := providers.CheckRecursionGuard(os.Environ(), effectiveMaxDepth); err != nil {
+		env := ipc.DelegationEnv(ctx)
+		effectiveMaxDepth := providers.EffectiveMaxDepth(env, in.MaxDepth)
+		if err := providers.CheckRecursionGuard(env, effectiveMaxDepth); err != nil {
 			return nil, err
 		}
 		if in.RepoID == "" && e != nil {
@@ -142,24 +145,27 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 			}
 		}
 		sub, execMode, waitTimeout, err := in.Normalize(in.Cwd, normCfg)
-		if err != nil {
+		if err != nil && err != model.ErrInferredPatch {
 			return nil, err
 		}
+		sub.Task.WorkerDepth = providers.WorkerDepthFromEnv(env)
 		sub.Task.MaxDepth = effectiveMaxDepth
 
 		var initial *model.InitialRoute
 		var j model.Job
 		isAuto := (in.Target == nil || in.Target.Provider == "" || in.Target.Provider == "auto") &&
 			in.PreferredProvider == "" && in.PreferredModel == "" && sub.Task.PreferredProvider == "" && sub.Task.PreferredModel == ""
-		if isAuto && e != nil {
+		if err == model.ErrInferredPatch {
+			j, err = e.ReplayInferredPatch(ctx, sub)
+		} else if isAuto && e != nil {
 			var complexityPtr *float64
 			if in.HasComplexity || in.Complexity != 0 {
 				c := in.Complexity
 				complexityPtr = &c
 			}
-			j, initial, err = e.SubmitAutoRouted(sub, in.Category, complexityPtr)
+			j, initial, err = e.SubmitAutoRoutedContext(ctx, sub, in.Category, complexityPtr)
 		} else {
-			j, err = e.SubmitRouted(sub, nil)
+			j, err = e.SubmitRoutedContext(ctx, sub, nil)
 		}
 		route := j.InitialRoute
 		if err != nil {
@@ -223,21 +229,30 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 	add(s, e, "delegate_batch", "Queue up to eight tasks with dependencies and optional verified result handoffs.", false,
 		func(ctx context.Context, input model.BatchInput) (response, error) {
 			in := model.Batch(input)
+			env := ipc.DelegationEnv(ctx)
+			in.WorkerDepth = providers.WorkerDepthFromEnv(env)
+			for i, item := range in.Items {
+				depth := providers.EffectiveMaxDepth(env, item.MaxDepth)
+				if err := providers.CheckRecursionGuard(env, depth); err != nil {
+					return nil, err
+				}
+				// Preserve the digest of legacy batches with an implicit default.
+				if item.MaxDepth > 0 {
+					in.Items[i].MaxDepth = depth
+				}
+			}
 			if repo, ok := e.Repo(in.RepoID); ok && repo.PrivateSource != nil {
 				if !repo.PrivateSource.WriterIsolationVerified || !repo.PrivateSource.AllowWrite {
 					return nil, model.GateError("POLICY_DENIED", "WRITER_ISOLATION_UNVERIFIED", "private source batch requires verified writer isolation and explicit write admission", "verify_writer_isolation_and_enable_allow_write")
 				}
 			}
-			routes, admissionErr := readiness.M1Routes(ctx, cfg, r, in, time.Now().UTC())
-			if routes != nil || admissionErr != nil {
-				j, err := e.SubmitM1Batch(in, routes, admissionErr)
-				return jobResponse(j), err
-			}
-			j, err := e.SubmitBatch(in)
+			j, err := e.SubmitBatchContext(ctx, in, func(ctx context.Context) ([]model.OpenCodeRoute, error) {
+				return readiness.M1Routes(ctx, cfg, r, in, time.Now().UTC())
+			})
 			return jobResponse(j), err
 		})
 	add(s, e, "get_job_status", "Read a job status without waiting for completion.", false,
-		func(_ context.Context, in jobID) (response, error) {
+		func(_ context.Context, in diagnosticJobID) (response, error) {
 			if !model.ValidID(in.JobID) {
 				return nil, model.Error("INVALID_INPUT", "invalid job_id")
 			}
@@ -245,8 +260,11 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 			if err != nil {
 				return nil, err
 			}
+			if !in.visible(j) {
+				return nil, model.Error("NOT_FOUND", "job not found under current repository policy")
+			}
 			out := jobResponse(j)
-			addRoutingEvidence(out, store.ProjectRoutingEvidence(j, knownModel))
+			addRoutingEvidence(out, store.ProjectRoutingEvidence(j, auditModelIdentity(j, e.CandidatesSnapshot())))
 			return out, nil
 		})
 	add(s, e, "list_jobs", "List durable jobs visible under current repository policies.", false,
@@ -355,8 +373,8 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 			}
 			return out, nil
 		})
-	add(s, e, "list_capabilities", "Show scheduler and provider availability, including closed execution gates.", true,
-		func(_ context.Context, in capabilitiesInput) (response, error) {
+	add(s, e, "list_capabilities", "Show scheduler and provider availability. To refresh OpenCode catalog metadata, set refresh_catalog with repo_id and provider opencode.", true,
+		func(ctx context.Context, in capabilitiesInput) (response, error) {
 			if e == nil {
 				return response{"scheduler_status": "state_busy", "next_action": "reconnect_after_owner_exits",
 					"version": model.Version, "binary_sha256": execution.SelfBinarySHA256()}, nil
@@ -366,10 +384,21 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 					return nil, model.GateError("REPO_NOT_REGISTERED", "REPO_NOT_REGISTERED", "repository is not registered", "register_repository_in_config")
 				}
 			}
-			capacity, warnings, preview := e.Capacity(in.RepoID)
 			repoProviders := e.RepoProviders(in.RepoID)
+			if in.RefreshCatalog {
+				if in.RepoID == "" || in.Provider != "opencode" {
+					return nil, model.Error("INVALID_INPUT", "refresh_catalog requires repo_id and provider opencode")
+				}
+				if !slices.ContainsFunc(repoProviders, func(p string) bool { return orchestration.NormalizeProvider(p) == "opencode" }) {
+					return nil, model.Error("POLICY_DENIED", "repository does not allow OpenCode")
+				}
+				if err := e.RefreshOpenCodeCatalog(ctx); err != nil && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+			}
+			capacity, warnings, preview := e.Capacity(in.RepoID)
 			items := make([]model.Capability, 0)
-			for _, c := range r.Candidates {
+			for _, c := range e.CandidatesSnapshot() {
 				if in.Provider != "" && orchestration.NormalizeProvider(c.Provider) != orchestration.NormalizeProvider(in.Provider) {
 					continue
 				}
@@ -445,7 +474,7 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 		})
 
 	add(s, e, "get_routing_audit", "Retrieve dynamic routing decision history and fallbacks for a given job ID.", true,
-		func(_ context.Context, in jobID) (response, error) {
+		func(_ context.Context, in diagnosticJobID) (response, error) {
 			if !model.ValidID(in.JobID) {
 				return nil, model.Error("INVALID_INPUT", "invalid job_id")
 			}
@@ -456,19 +485,45 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 			if err != nil {
 				return nil, err
 			}
+			if !in.visible(j) {
+				return nil, model.Error("NOT_FOUND", "job not found under current repository policy")
+			}
 			if history == nil {
 				history = []store.JobRoutingAudit{}
 			}
+			truncated := len(history) > store.RoutingAttemptLimit
+			if truncated {
+				history = history[len(history)-store.RoutingAttemptLimit:]
+			}
+			knownModel := auditModelIdentity(j, e.CandidatesSnapshot())
 			for i := range history {
 				history[i] = store.ProjectLegacyRoutingAudit(history[i], knownModel)
 			}
 			evidence := store.ProjectRoutingEvidence(j, knownModel)
 			out := response{"job_id": j.ID, "attempts": history, "status": j.Status}
+			if truncated {
+				out["attempts_truncated"] = true
+			}
 			addRoutingEvidence(out, evidence)
 			return out, nil
 		})
 
 	return s
+}
+
+// Historical model names containing host-like components need exact identity
+// evidence, just as current names need an available catalog entry.
+func auditModelIdentity(j model.Job, candidates []model.Capability) store.ModelIdentity {
+	historical := orchestration.HistoricalModelIdentity(j)
+	return func(provider, name string) bool {
+		if historical(provider, name) {
+			return true
+		}
+		normalized := orchestration.NormalizeProvider(provider)
+		return slices.ContainsFunc(candidates, func(c model.Capability) bool {
+			return c.Status == "available" && c.Model == name && (normalized == "" || orchestration.NormalizeProvider(c.Provider) == normalized)
+		})
+	}
 }
 
 func sameRoute(c model.Capability, d model.Decision) bool {
@@ -513,6 +568,14 @@ func routingSummary(items []model.Capability, breakers []map[string]any, routes 
 
 func addRoutingEvidence(out response, evidence store.RoutingEvidence) {
 	out["reason_code"] = evidence.ReasonCode
+	out["execution_state"] = evidence.ExecutionState
+	out["check_summary"] = evidence.CheckSummary
+	if len(evidence.Verification) > 0 {
+		out["verification"] = evidence.Verification
+	}
+	if evidence.NextAction != "" {
+		out["next_action"] = evidence.NextAction
+	}
 	if evidence.RoutingProfile != "" {
 		out["routing_profile"] = evidence.RoutingProfile
 	}

@@ -67,15 +67,13 @@ func TestDecodeCodexBar084AntigravityWindows(t *testing.T) {
 
 func TestDecodeCodexBar084CodexWindows(t *testing.T) {
 	now := time.Date(2026, 11, 12, 9, 45, 0, 0, time.UTC)
-	rows, err := decodeCodexBar(strings.NewReader(codexbar084codex(t)), "codex", "oauth", "", now)
+	rows, err := decodeCodexBar(strings.NewReader(codexBar084Fixture(t, "codexbar_084_codex.json")), "codex", "oauth", "", now)
 	if err != nil || len(rows) != 2 ||
 		(rows[0].Bucket != "primary" && rows[0].Bucket != BarCodexBurst) || rows[0].WindowMinutes != 300 || *rows[0].Remaining != 87.6 ||
 		(rows[1].Bucket != "secondary" && rows[1].Bucket != BarCodexWeekly) || rows[1].WindowMinutes != 10080 || *rows[1].Remaining != 68.3 {
 		t.Fatalf("wrong codex windows: %+v %v", rows, err)
 	}
 }
-
-func codexbar084codex(t *testing.T) string { return codexBar084Fixture(t, "codexbar_084_codex.json") }
 
 func TestDecodeCodexBar084CopilotAndClaude(t *testing.T) {
 	now := time.Date(2026, 11, 12, 9, 45, 0, 0, time.UTC)

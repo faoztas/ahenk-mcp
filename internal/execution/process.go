@@ -28,17 +28,18 @@ type FixtureHarness struct {
 }
 
 type FixtureInput struct {
-	Harness     *FixtureHarness            `json:"harness,omitempty"`
-	AGY         *model.AGYRunEvidence      `json:"agy,omitempty"`
-	OpenCode    *model.OpenCodeRunEvidence `json:"opencode,omitempty"`
-	Codex       *model.CLIRunEvidence      `json:"codex,omitempty"`
-	Claude      *model.CLIRunEvidence      `json:"claude,omitempty"`
-	ACP         *model.ACPRunEvidence      `json:"acp,omitempty"`
-	Local       *model.LocalRunEvidence    `json:"local,omitempty"`
-	Summary     string                     `json:"summary"`
-	Patch       string                     `json:"patch,omitempty"`
-	DelayMillis int                        `json:"delay_ms,omitempty"`
-	Failure     string                     `json:"failure,omitempty"`
+	ObservedInput *model.WorkerInputDigest   `json:"-"` // Host observation, never accepted from the subprocess.
+	Harness       *FixtureHarness            `json:"harness,omitempty"`
+	AGY           *model.AGYRunEvidence      `json:"agy,omitempty"`
+	OpenCode      *model.OpenCodeRunEvidence `json:"opencode,omitempty"`
+	Codex         *model.CLIRunEvidence      `json:"codex,omitempty"`
+	Claude        *model.CLIRunEvidence      `json:"claude,omitempty"`
+	ACP           *model.ACPRunEvidence      `json:"acp,omitempty"`
+	Local         *model.LocalRunEvidence    `json:"local,omitempty"`
+	Summary       string                     `json:"summary"`
+	Patch         string                     `json:"patch,omitempty"`
+	DelayMillis   int                        `json:"delay_ms,omitempty"`
+	Failure       string                     `json:"failure,omitempty"`
 }
 
 func fixtureEnv() []string {
@@ -366,8 +367,17 @@ func SelfBinarySHA256() string {
 			return
 		}
 		defer f.Close()
+		before, err := f.Stat()
+		if err != nil || !before.Mode().IsRegular() || !isRunningImage(before) {
+			return
+		}
 		h := sha256.New()
-		if _, err := io.Copy(h, f); err == nil {
+		n, err := io.Copy(h, f)
+		if err != nil || n != before.Size() {
+			return
+		}
+		after, err := f.Stat()
+		if err == nil && before.Size() == after.Size() && before.ModTime() == after.ModTime() {
 			selfBinarySHA256 = hex.EncodeToString(h.Sum(nil))
 		}
 	})

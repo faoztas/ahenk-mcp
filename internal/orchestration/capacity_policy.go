@@ -79,10 +79,30 @@ func qualityFor(c model.Capability, role string) model.QualityEvidence {
 }
 
 func workerCostAllowed(c model.Capability) bool {
-	if c.Mode == "fixture" || c.Mode == "" && c.Cost == nil {
-		return true
-	}
 	if c.Provider == "codex" || c.Provider == "claude" {
+		// The repository allowlist admits its CLI. Explicit billing metadata
+		// must agree with that worker. Price additionally verifies the task scope.
+		cost := c.Cost
+		if cost == nil {
+			return true
+		}
+		if cost.Policy != "SUBSCRIPTION_ONLY" || c.Mode != "cli" {
+			return false
+		}
+		if route := cost.VerifiedRoute; route != nil {
+			worker := model.CostRoute{Provider: c.Provider, Model: c.Model, Fingerprint: c.Fingerprint,
+				Adapter: c.Mode, Account: cost.Account, Scope: route.Scope}
+			if c.Fingerprint == "" || cost.Account == "" || *route != worker {
+				return false
+			}
+		}
+		if cost.Account == "" {
+			return true
+		}
+		matches, _ := (model.PrivateRoute{ExpectedAccount: cost.Account}).AccountMatches(c)
+		return matches
+	}
+	if c.Mode == "fixture" || c.Mode == "" && c.Cost == nil {
 		return true
 	}
 	if c.Cost == nil {
@@ -113,10 +133,14 @@ func controllerWindow(rows []providers.Quota, minutes int, now time.Time) provid
 	if minutes == 300 {
 		q.Bucket = "five_hour"
 	}
+	primary, legacy := providers.BarCodexWeekly, "secondary"
+	if minutes == 300 {
+		primary, legacy = providers.BarCodexBurst, "primary"
+	}
 	for _, raw := range rows {
 		// Extra model windows are exposed separately. The controller's active
 		// model is not known, so they cannot stand in for account windows.
-		if raw.Provider != "" && raw.Provider != "codex" || raw.WindowMinutes != minutes || strings.HasPrefix(raw.Bucket, "extra:") {
+		if raw.Provider != "" && raw.Provider != "codex" || raw.WindowMinutes != minutes || raw.Bucket != primary && raw.Bucket != legacy {
 			continue
 		}
 		row := raw.At(now)
@@ -180,6 +204,7 @@ func (e *Engine) rememberQuota(provider string, rows []providers.Quota, now time
 	// A failed read contains a single unknown sentinel. Keep the original
 	// observation timestamp so a failed refresh cannot extend its lifetime.
 	if len(rows) == 1 && rows[0].Bucket == "unknown" && rows[0].State == "UNKNOWN" &&
+		rows[0].Reason == "USAGE_UNAVAILABLE" && rows[0].AccountMatch == "UNKNOWN" &&
 		slices.ContainsFunc(e.quotas[provider], func(q providers.Quota) bool { return verifiedQuota(q.At(now)) }) {
 		return
 	}
@@ -288,14 +313,20 @@ func (e *Engine) agyReserve(j model.Job, family string, now time.Time, budget ti
 			if overlapsSample && !a.StartedAt.After(now) && (a.AGY == nil || a.AGY.PromptSent) {
 				r.floor += a.AGYWeeklyBuffer
 			}
-			if sameAccount && a.AGY != nil && a.AGY.WeeklyReserve != nil && a.AGY.ReserveAccountSHA256 != "" &&
+			if sameAccount && a.AGY != nil && a.AGY.WeeklyReserve != nil && model.ValidSHA256(strings.ToLower(a.AGY.ReserveAccountSHA256)) &&
 				strings.EqualFold(a.AGY.ReserveAccountSHA256, e.cfg.CodexBarAccountSHA256["agy"]) {
 				ev := a.AGY.WeeklyReserve
-				if bucket != "" && observerBucket(ev.Bucket) == bucket && ev.ObservedAt.After(r.weekly.ObservedAt) && !ev.ObservedAt.After(now) &&
-					ev.ResetAt != nil && ev.ResetAt.After(now) && now.Sub(ev.ObservedAt) <= 5*time.Minute {
-					r.weekly = providers.Quota{Provider: "agy", Family: family, Bucket: ev.Bucket, WindowMinutes: minutes,
+				// Older native receipts carry only the named bucket, which fixes its
+				// duration. The seven-day CodexBar alias is not a native 3p window.
+				if bucket != "" && observerBucket(ev.Bucket) == bucket && (ev.WindowMinutes == 0 || ev.WindowMinutes == minutes) &&
+					ev.ObservedAt.After(r.weekly.ObservedAt) && !ev.ObservedAt.After(now) && now.Sub(ev.ObservedAt) <= 5*time.Minute &&
+					ev.Remaining > 0 && ev.Remaining <= 100 && ev.ResetAt != nil && ev.ResetAt.After(now) {
+					q := providers.Quota{Provider: "agy", Family: family, Bucket: ev.Bucket, WindowMinutes: minutes,
 						Unit: "percent", State: "KNOWN", Remaining: &ev.Remaining, ObservedAt: ev.ObservedAt,
 						ResetAt: ev.ResetAt, Source: "agy_usage", AccountMatch: "SAME_NATIVE_CLI_CONTEXT"}
+					if q = q.At(now); q.Remaining != nil {
+						r.weekly = q
+					}
 				}
 			}
 		}

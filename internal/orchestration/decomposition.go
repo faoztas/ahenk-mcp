@@ -31,7 +31,9 @@ func planningTask(task model.Task, review bool) model.Task {
 	}{task.Objective, task.Mode, task.AllowedPaths, task.Acceptance, review})
 	p := task
 	p.Decompose, p.Mode, p.ExecutionProfile, p.TaskClass = false, "read_only", "restricted", "planning"
-	p.PreferredProvider, p.PreferredModel = "", ""
+	if openCodeTaskPin(p) == "" {
+		p.PreferredProvider, p.PreferredModel = "", ""
+	}
 	p.Objective = "Return one JSON object with a steps array, as the summary string if a wrapper is required. Each step has exactly key, kind, objective, paths and depends_on. " +
 		"Use one to eight steps. Use kind inspect for read-only analysis, implement for the single patch producer, and review for independent review of that producer. " +
 		"Select exact paths from the request. For implement and review, include all requested paths, including registered test files. Use short ASCII keys and dependency keys. A review must directly depend on implement. " +
@@ -107,7 +109,9 @@ func buildPlan(parent model.Job, repo model.Repo, summary string, now time.Time)
 		t.Objective = s.Objective
 		t.AllowedPaths = slices.Clone(s.Paths)
 		t.UntrackedPaths = slices.DeleteFunc(slices.Clone(t.UntrackedPaths), func(p string) bool { return !model.InScope(p, t.AllowedPaths) })
-		t.PreferredProvider, t.PreferredModel = "", ""
+		if openCodeTaskPin(t) == "" {
+			t.PreferredProvider, t.PreferredModel = "", ""
+		}
 		var handoff []model.HandoffFrom
 		switch s.Kind {
 		case "inspect":
@@ -138,7 +142,7 @@ func buildPlan(parent model.Job, repo model.Repo, summary string, now time.Time)
 		if t.Validate(repo) != nil {
 			return nil, invalid
 		}
-		child := model.Job{ID: ids[i], RepoID: parent.RepoID, Parent: parent.ID, Key: s.Key, Task: t, Status: model.Created,
+		child := model.Job{RepositoryContextAuthorized: parent.RepositoryContextAuthorized, ID: ids[i], RepoID: parent.RepoID, Parent: parent.ID, Key: s.Key, Task: t, Status: model.Created,
 			RoutingProfile: parent.RoutingProfile, RoutingProfileSource: parent.RoutingProfileSource,
 			QualityRole: routingRole(t), RoutingMode: parent.RoutingMode, CreatedAt: now, DeadlineAt: parent.DeadlineAt,
 			PolicyDigest: parent.PolicyDigest, HandoffFrom: handoff}

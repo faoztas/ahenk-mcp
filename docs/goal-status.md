@@ -1,6 +1,6 @@
 # Goal status
 
-The M1 acceptance run completed G-001 through G-008. Offline fixture evidence and live provider evidence are recorded separately.
+The statuses below record milestone acceptance on the builds and routes cited. The 26 November pilot and the integrated release gate have separate evidence.
 
 | Goal | Status | Evidence or next requirement |
 | --- | --- | --- |
@@ -34,12 +34,31 @@ The M1 acceptance run completed G-001 through G-008. Offline fixture evidence an
 | G-028 Daniiislo fallback | DEFERRED | Preserve the existing integration and verify safe fallback conditions. |
 | G-029 Third local provider | DEFERRED | User approval and live local inference evidence are required. |
 | G-030 Copilot Student eligibility | DEFERRED | Keep disabled until Claude-only eligibility and cost policy are verified. |
-| G-031 Multi-client IPC | DEFERRED | Evaluate after single-client acceptance. |
-| G-032 Observability and dashboard | DEFERRED | Complete per-job evidence before adding an optional interface. |
+| G-031 Multi-client IPC | PARTIAL | On 26 November, two identical local Intel packages passed the extracted two-client, restart and cleanup test. Release qualification awaits full test, race, vet and module checks plus the extracted package test on the integrated revision in [Intel CI](../.github/workflows/ci.yml). |
+| G-032 Observability and dashboard | PARTIAL | Per-job status and routing audit expose the first choice and actual attempts. The local routing panel shows recent jobs for the selected repository and edits its preferences. Integrated operator diagnosis and a broader dashboard remain open. |
 | G-033 Open-source readiness | DONE | Apache-2.0, English text, public repository metadata, publication inventory and Intel macOS package verified. [Evidence](evidence/m2a-acceptance.md#open-source-readiness) |
 | G-034 Adaptive quality and capacity orchestration | DONE | Three-source capacity, quality-first routing, reserve enforcement and MCP warnings passed deterministic and read-only live acceptance. [Evidence](evidence/g034-capacity-orchestration.md) |
 | G-035 AGY 1.5.4 worker compatibility | DONE | Exact signed version passed scoped Headless read-only and opt-in trusted-local coding acceptance. [Evidence](evidence/g023-g035-alpha4.md) |
 | G-036 OpenCode Free availability reconciliation | DONE | Exact-route zero-cost success superseded the original cooldown and survived restart. Later provider failures remain independent observations. [Evidence](evidence/g036-opencode-reconciliation.md) |
+
+## Host pilot baseline on 26 November 2026
+
+All eight host directions await testing on the newest candidate. The rows below record the earlier pilot binaries. A release claim requires a new host call on the candidate with the expected binary hash, actual target worker, terminal result, exact marker and stable replay.
+
+| Machine and host | Target | Observed result |
+| --- | --- | --- |
+| Intel Gemini | Codex | One attempt failed in 158 ms. Replay returned the failed job. |
+| Intel Gemini | OpenCode | No job submitted. The installed 2.4.1 binary failed the identity gate. |
+| Intel OpenCode (i03) | AGY Headless | A real `gemini-3.8-flash-medium` job returned the exact marker after a separate job failed binary verification. Worker quota remained `UNKNOWN`. |
+| Intel OpenCode | Codex | One attempt failed in 137 ms. The weekly quota observation did not establish the cause. |
+| Intel Codex | AGY Headless | Old server binary, `state_busy`, no job submitted. |
+| Intel Codex | OpenCode | Old server binary, `state_busy`, no job submitted. The OpenCode binary also differed from the pin. |
+| M2 Pro Codex | Claude CLI | Awaiting live host evidence. |
+| M2 Pro Claude Code | Codex CLI | Awaiting live host evidence. |
+
+Separately, on 26 November 2026, `opencode/big-pickle` was the only model in the Intel OpenCode 2.4.1 catalog check with explicit zero prices for input, output, cache reads and cache writes. A direct anonymous `native_read_ask` run and an independent confirmation returned `AHENK_FREE_ROUTE_OK`. The confirmed synthetic read-only receipt matched the selected model and catalog and reported 833 input tokens, 10 output tokens and zero cost. Remaining quota was `UNKNOWN`. Future runs require fresh catalog evidence. [Direct adapter acceptance test](../internal/providers/opencode_current_test.go)
+
+The 26 November baseline at `6cb416fb59db` with local Codex CLI changes passed the normal suite, vet, module verification and local Intel package checks. Its arm64 executable was cross-built on Intel. The full race suite and CI for the integrated release candidate require a separate record. A marker verifies one worker response. Scoped file reading, independent patch review and comparative routing performance each require their own evidence.
 
 ## M1 readiness evidence
 

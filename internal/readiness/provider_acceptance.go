@@ -62,7 +62,9 @@ type ProviderAcceptanceRow struct {
 
 	Usage *UsageEvidence `json:"usage,omitempty"`
 
-	Cost *model.CostEvidence `json:"cost,omitempty"`
+	ObservedAGYProfile *model.ScopedExecutionProfile `json:"observed_agy_profile,omitempty"`
+	ObservedRoute      *model.CostRoute              `json:"observed_route,omitempty"`
+	Cost               *model.CostEvidence           `json:"cost,omitempty"`
 
 	QuotaState     string   `json:"quota_state"`
 	QuotaRemaining *float64 `json:"quota_remaining,omitempty"`
@@ -226,6 +228,18 @@ func VerifyProviderAcceptanceRow(row ProviderAcceptanceRow) error {
 		}
 	}
 
+	if row.Profile == BenchmarkProfilePrice {
+		if row.ObservedRoute == nil || !verifiedCostProtection(row.ObservedRoute, row.ObservedAGYProfile, row.Cost, row.Provider, row.Model, row.Account) {
+			return fmt.Errorf("price requires a verified free or included receipt for the observed worker")
+		}
+		transport := row.ObservedRoute.Adapter
+		if row.Provider == "opencode" {
+			transport = row.ObservedRoute.Transport
+		}
+		if transport != row.Transport {
+			return fmt.Errorf("price receipt transport does not match the executed transport")
+		}
+	}
 	if row.EvidenceKind != EvidenceKindSynthetic && row.EvidenceKind != EvidenceKindLive {
 		return fmt.Errorf("evidence kind %q is not allowed", row.EvidenceKind)
 	}
@@ -247,6 +261,22 @@ func VerifyProviderAcceptanceRow(row ProviderAcceptanceRow) error {
 		row.Account, row.Notes,
 		costPolicy, costStatus, costAccount,
 	}, "\n")
+	routes := []*model.CostRoute{row.ObservedRoute}
+	if p := row.ObservedAGYProfile; p != nil {
+		routes = append(routes, &p.Route)
+		scanned += "\n" + p.Name + "\n" + p.Status + "\n" + p.TaskClass
+	}
+	if row.Cost != nil {
+		routes = append(routes, row.Cost.VerifiedRoute)
+	}
+	for _, route := range routes {
+		if route != nil {
+			if strings.Contains(route.Account, "@") {
+				return fmt.Errorf("route account must not contain an email address")
+			}
+			scanned += fmt.Sprintf("\n%+v", *route)
+		}
+	}
 	if strings.Contains(row.Account, "@") {
 		return fmt.Errorf("row account must not contain an email address")
 	}

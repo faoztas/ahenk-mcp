@@ -73,6 +73,18 @@ func M1Routes(ctx context.Context, cfg model.Config, reg providers.Registry, req
 	if err != nil {
 		return nil, err
 	}
+	if reg.RefreshOpenCode != nil {
+		current, err := reg.RefreshOpenCode(ctx)
+		if err != nil {
+			return nil, model.Error("M1_ROUTE_NOT_VERIFIED", "OpenCode catalog refresh failed")
+		}
+		reg.Candidates = slices.DeleteFunc(slices.Clone(reg.Candidates), func(c model.Capability) bool { return c.Provider == "opencode" })
+		for _, c := range current {
+			if providers.FreeRouteIdentity(c) && model.ValidSHA256(c.OpenCodeCatalogSHA256) && providers.AllowsHandoff(c, request.Items[1].Task) {
+				reg.Candidates = append(reg.Candidates, c)
+			}
+		}
+	}
 	report := evaluate(cfg, reg, dir, jobs, imports, now)
 	if err := requireProviderSmokes(report, now); err != nil {
 		return nil, err
@@ -84,7 +96,7 @@ func M1Routes(ctx context.Context, cfg model.Config, reg providers.Registry, req
 	for _, c := range reg.Candidates {
 		if c.Provider == "opencode" && c.Status == "available" && requireProviderSmokes(report.forOpenCode(c), now) == nil {
 			routes = append(routes, model.OpenCodeRoute{Model: c.Model, Account: model.OpenCodeAccountID(c.OpenCodeAccount),
-				Fingerprint: c.Fingerprint, OpenCodeTransport: model.OpenCodeTransportID(c.OpenCodeTransport)})
+				OpenCodeCatalogSHA256: c.OpenCodeCatalogSHA256, OpenCodeEndpoint: c.OpenCodeEndpoint, Fingerprint: c.Fingerprint, OpenCodeTransport: model.OpenCodeTransportID(c.OpenCodeTransport)})
 		}
 	}
 	if len(routes) == 0 {

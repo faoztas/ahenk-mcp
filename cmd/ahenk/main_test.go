@@ -590,6 +590,12 @@ func TestPrivateWorkAdmissionAndLocalRunners(t *testing.T) {
 		t.Fatalf("expected PERSONAL_DATA_CLASSIFIED, got %+v", got)
 	}
 
+	unclassified := readTask
+	unclassified.DataClass = ""
+	if got := call("delegate_task", model.Submission{RepoID: "priv", RequestID: "unclassified", Task: unclassified}); got["code"] != "POLICY_DENIED" || got["job_id"] != nil {
+		t.Errorf("omitted class admitted private execution: %+v", got)
+	}
+
 	// 4. Approved read-only private task succeeds and binds grant_digest and snapshot_id.
 	readID := call("delegate_task", model.Submission{RepoID: "priv", RequestID: "priv-read-ok", Task: readTask})["job_id"].(string)
 	wait(s, readID, model.Completed)

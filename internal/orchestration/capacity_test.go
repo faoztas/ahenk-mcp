@@ -108,18 +108,27 @@ func TestCapacityControllerWarningsT04T05T06T07T13T17(t *testing.T) {
 	e.route(&j, now)
 	finishWithoutRoute(&j)
 	w := requireWarning(t, e.capacityWarnings(j.ID, j.Route, j.Status, now), "CODEX_ONLY_WARNING")
-	if w.ResetAt == nil || !w.ResetAt.Equal(reset) {
-		t.Fatal("T05 reset was lost")
+	if w.ResetAt == nil || !w.ResetAt.Equal(*e.quotas["codex"][0].ResetAt) || w.RetryAt == nil || !w.RetryAt.Equal(reset) {
+		t.Fatal("T05 Codex reset and external retry have different sources", w)
 	}
 	again := requireWarning(t, e.capacityWarnings(j.ID, j.Route, j.Status, now.Add(time.Second)), "CODEX_ONLY_WARNING")
 	if again.ID != w.ID {
 		t.Fatal("stable warning duplicated on poll")
 	}
 
+	e.quotas["codex"][0].ResetAt = nil
+	withoutReset := requireWarning(t, e.capacityWarnings(j.ID, j.Route, j.Status, now), "CODEX_ONLY_WARNING")
+	if withoutReset.ResetAt != nil || withoutReset.RetryAt == nil || !withoutReset.RetryAt.Equal(reset) {
+		t.Fatal("OpenCode retry filled an absent controller reset", withoutReset)
+	}
 	e.quotas["codex"][0] = quotaFixture("codex", "primary", "", 300, 0, now)
 	warnings := e.capacityWarnings(j.ID, j.Route, j.Status, now)
-	requireWarning(t, warnings, "CODEX_5H_EXHAUSTED_OPENCODE_UNAVAILABLE")
-	requireWarning(t, warnings, "ALL_ELIGIBLE_CAPACITY_BLOCKED")
+	for _, code := range []string{"CODEX_5H_EXHAUSTED_OPENCODE_UNAVAILABLE", "ALL_ELIGIBLE_CAPACITY_BLOCKED"} {
+		warning := requireWarning(t, warnings, code)
+		if warning.ResetAt == nil || !warning.ResetAt.Equal(*e.quotas["codex"][0].ResetAt) || warning.RetryAt == nil || !warning.RetryAt.Equal(reset) {
+			t.Fatal("wrong exhausted controller reset or earliest retry", warning)
+		}
+	}
 	if slices.ContainsFunc(warnings, func(w model.CapacityWarning) bool { return w.Code == "CODEX_ONLY_WARNING" }) {
 		t.Fatal("T06/T17 claimed exhausted controller usable")
 	}

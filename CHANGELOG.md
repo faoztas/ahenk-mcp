@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Added repository routing presets, one-job overrides and a local operator panel. The MCP routing audit exposes the initial choice and actual attempts.
+- Added two-client IPC and restart coverage for the extracted Intel package. Candidate qualification is tracked in the [goal ledger](docs/goal-status.md).
+
 ## 0.3.0-beta.1
 
 - Added bounded automatic decomposition to the existing MCP scheduler, with planning-qualified routing and verified independent review for applicable patches.

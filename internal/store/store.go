@@ -12,7 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
 	"syscall"
 	"time"
 
@@ -82,10 +82,24 @@ func stateDirectory(dir string) (string, error) {
 type jobRecord struct {
 	*model.Job
 	HasComplexity bool `json:"has_complexity,omitempty"`
+	WorkerDepth   int  `json:"worker_depth,omitempty"`
 }
 
 func marshalJob(j model.Job) ([]byte, error) {
-	return json.Marshal(jobRecord{Job: &j, HasComplexity: j.Task.HasComplexity})
+	// Legacy rows may contain arbitrary CLI diagnostics. Clean those on the next
+	// save without mutating the scheduler's in-memory snapshot.
+	copied := false
+	for i, a := range j.Attempts {
+		if !isDiagnosticCLI(a.Provider) || a.ProviderReason == cliProviderReason(a.ProviderReason) {
+			continue
+		}
+		if !copied {
+			j.Attempts = slices.Clone(j.Attempts)
+			copied = true
+		}
+		j.Attempts[i].ProviderReason = ""
+	}
+	return json.Marshal(jobRecord{Job: &j, HasComplexity: j.Task.HasComplexity, WorkerDepth: j.Task.WorkerDepth})
 }
 
 func unmarshalJob(body []byte, j *model.Job) error {
@@ -93,6 +107,7 @@ func unmarshalJob(body []byte, j *model.Job) error {
 	if err := json.Unmarshal(body, &record); err != nil {
 		return err
 	}
+	j.Task.WorkerDepth = record.WorkerDepth
 	j.Task.HasComplexity = record.HasComplexity || j.Task.Complexity != 0
 	return nil
 }
@@ -106,20 +121,7 @@ type JobEvidence struct {
 // ReadEvidence reads a consistent snapshot of the existing jobs and audit log
 // without acquiring scheduler ownership or initializing the state.
 func ReadEvidence(ctx context.Context, dir string) (string, []JobEvidence, error) {
-	actual, err := stateDirectory(dir)
-	if err != nil {
-		return "", nil, err
-	}
-	path := filepath.Join(actual, "state.sqlite")
-	info, err := os.Lstat(path)
-	if err != nil {
-		return "", nil, err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || int(info.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
-		return "", nil, errors.New("unsafe state database")
-	}
-	uri := url.URL{Scheme: "file", Path: path, RawQuery: readOnlyStateQuery}
-	db, err := sql.Open("sqlite", uri.String())
+	actual, db, err := openEvidenceDB(dir)
 	if err != nil {
 		return "", nil, err
 	}
@@ -144,6 +146,27 @@ func ReadEvidence(ctx context.Context, dir string) (string, []JobEvidence, error
 		jobs = append(jobs, j)
 	}
 	return actual, jobs, rows.Err()
+}
+
+func openEvidenceDB(dir string) (string, *sql.DB, error) {
+	actual, err := stateDirectory(dir)
+	if err != nil {
+		return "", nil, err
+	}
+	path := filepath.Join(actual, "state.sqlite")
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || int(info.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+		return "", nil, errors.New("unsafe state database")
+	}
+	uri := url.URL{Scheme: "file", Path: path, RawQuery: readOnlyStateQuery}
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return "", nil, err
+	}
+	return actual, db, nil
 }
 
 func (s *Store) init() error {
@@ -242,15 +265,21 @@ func (s *Store) Insert(jobs []model.Job, digest string) (string, error) {
 // InsertWithAdmission returns an existing matching request even when new
 // submissions would fail the current admission check.
 func (s *Store) InsertWithAdmission(jobs []model.Job, digest string, admissionErr error) (string, error) {
-	id, _, err := s.InsertRouted(jobs, digest, admissionErr, nil, nil)
+	id, _, err := s.InsertRouted(context.Background(), jobs, digest, admissionErr, nil, nil)
 	return id, err
+}
+
+func (s *Store) SubmissionDigest(ctx context.Context, job model.Job) (string, error) {
+	var digest string
+	err := s.db.QueryRowContext(ctx, "SELECT digest FROM jobs WHERE id=? AND repo=? AND request=?", job.ID, job.RepoID, job.RequestID).Scan(&digest)
+	return digest, err
 }
 
 type LegacyMatch func(digest string, job model.Job, first *JobRoutingAudit) bool
 
 // InsertRouted commits the first routing decision alongside the job that owns it.
-func (s *Store) InsertRouted(jobs []model.Job, digest string, admissionErr error, initial *JobRoutingAudit, legacyMatch LegacyMatch) (string, bool, error) {
-	tx, err := s.db.Begin()
+func (s *Store) InsertRouted(ctx context.Context, jobs []model.Job, digest string, admissionErr error, initial *JobRoutingAudit, legacyMatch LegacyMatch) (string, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", false, err
 	}
@@ -258,17 +287,17 @@ func (s *Store) InsertRouted(jobs []model.Job, digest string, admissionErr error
 	first := jobs[0]
 	var existing, previous string
 	var body []byte
-	err = tx.QueryRow("SELECT id,digest,body FROM jobs WHERE repo=? AND request=?", first.RepoID, first.RequestID).Scan(&existing, &previous, &body)
+	err = tx.QueryRowContext(ctx, "SELECT id,digest,body FROM jobs WHERE repo=? AND request=?", first.RepoID, first.RequestID).Scan(&existing, &previous, &body)
 	if err == nil {
 		if previous == digest {
 			return existing, false, nil
 		}
-		if legacyMatch != nil && !strings.HasPrefix(previous, "v2:") {
+		if legacyMatch != nil {
 			var job model.Job
 			if err := unmarshalJob(body, &job); err != nil {
 				return "", false, err
 			}
-			audit, err := scanRoutingAudit(tx.QueryRow(routingAuditSelect+" WHERE job_id=? AND attempt_number=1", existing))
+			audit, err := scanRoutingAudit(tx.QueryRowContext(ctx, routingAuditSelect+" WHERE job_id=? AND attempt_number=1", existing))
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return "", false, err
 			}
@@ -284,13 +313,18 @@ func (s *Store) InsertRouted(jobs []model.Job, digest string, admissionErr error
 	if admissionErr != nil {
 		return "", false, admissionErr
 	}
-	if err := insertJobs(tx, jobs, digest); err != nil {
+	if err := insertJobs(ctx, tx, jobs, digest); err != nil {
 		return "", false, err
 	}
 	if initial != nil {
-		if err := insertRoutingAuditTx(tx, *initial); err != nil {
+		if err := insertRoutingAuditTx(ctx, tx, *initial); err != nil {
 			return "", false, err
 		}
+	}
+	// Commit arbitrates concurrent cancellation. Once it succeeds the receipt
+	// belongs to the scheduler, even if the caller has since disconnected.
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return "", false, context.DeadlineExceeded
 	}
 	if err := tx.Commit(); err != nil {
 		return "", false, err
@@ -298,7 +332,7 @@ func (s *Store) InsertRouted(jobs []model.Job, digest string, admissionErr error
 	return first.ID, true, nil
 }
 
-func insertJobs(tx *sql.Tx, jobs []model.Job, digest string) error {
+func insertJobs(ctx context.Context, tx *sql.Tx, jobs []model.Job, digest string) error {
 	for _, j := range jobs {
 		b, err := marshalJob(j)
 		if err != nil {
@@ -308,10 +342,10 @@ func insertJobs(tx *sql.Tx, jobs []model.Job, digest string) error {
 		if j.RequestID != "" {
 			key = j.RequestID
 		}
-		if _, err := tx.Exec("INSERT INTO jobs(id,repo,request,digest,body) VALUES(?,?,?,?,?)", j.ID, j.RepoID, key, digest, b); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO jobs(id,repo,request,digest,body) VALUES(?,?,?,?,?)", j.ID, j.RepoID, key, digest, b); err != nil {
 			return err
 		}
-		if err := audit(tx, j); err != nil {
+		if err := audit(ctx, tx, j); err != nil {
 			return err
 		}
 	}
@@ -342,17 +376,17 @@ func (s *Store) Expand(parent model.Job, children []model.Job) error {
 	if n != 1 {
 		return ErrConflict
 	}
-	if err := audit(tx, parent); err != nil {
+	if err := audit(context.Background(), tx, parent); err != nil {
 		return err
 	}
-	if err := insertJobs(tx, children, ""); err != nil {
+	if err := insertJobs(context.Background(), tx, children, ""); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func audit(tx *sql.Tx, j model.Job) error {
-	_, err := tx.Exec("INSERT INTO audit(job,at,status,reason) VALUES(?,?,?,?)", j.ID, time.Now().UTC().Format(time.RFC3339Nano), j.Status, j.Reason)
+func audit(ctx context.Context, tx *sql.Tx, j model.Job) error {
+	_, err := tx.ExecContext(ctx, "INSERT INTO audit(job,at,status,reason) VALUES(?,?,?,?)", j.ID, time.Now().UTC().Format(time.RFC3339Nano), j.Status, j.Reason)
 	return err
 }
 
@@ -370,7 +404,7 @@ func (s *Store) Save(jobs ...model.Job) error {
 		if _, err = tx.Exec("UPDATE jobs SET body=? WHERE id=?", b, j.ID); err != nil {
 			return err
 		}
-		if err = audit(tx, j); err != nil {
+		if err = audit(context.Background(), tx, j); err != nil {
 			return err
 		}
 		if err = syncTerminalRoutingAudit(tx, j); err != nil {

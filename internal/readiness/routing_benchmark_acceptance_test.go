@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/faoztas/ahenk-mcp/internal/model"
+	"github.com/faoztas/ahenk-mcp/internal/providers"
+	"github.com/faoztas/ahenk-mcp/internal/store"
 )
 
 func TestRoutingBenchmarkAcceptanceRequiresSampleAndPolicy(t *testing.T) {
@@ -528,5 +531,227 @@ func TestRoutingBenchmarkAcceptanceSerializedReceipts(t *testing.T) {
 	}
 	if _, err := VerifyRoutingBenchmarkAcceptance(decoded); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func measuredInputFixture(t *testing.T) BenchmarkSuite {
+	s := acceptanceBenchmarkFixture(t)
+	s.Protocol.Environment.ProviderMode = "live"
+	s.Protocol.SamplePlan.RequiredRoles = append(s.Protocol.SamplePlan.RequiredRoles, "reasoning")
+	for i := range s.Runs {
+		r := &s.Runs[i]
+		if r.Role == "debugging" && strings.HasSuffix(r.CaseID, "-0") {
+			r.Role = "reasoning"
+		}
+		task := model.Task{Objective: fmt.Sprintf("Review numbered fixture %d", i/4), Acceptance: []model.Check{{ID: "result", Description: "Verify expected behavior"}}, Mode: "read_only", DataClass: "synthetic", AllowedPaths: []string{"a", "b"}}
+		if r.Profile == "quality" {
+			slices.Reverse(task.AllowedPaths)
+		}
+		in := model.DigestWorkerInput(task, map[string]string{"a": "fixture", "b": "data"}, nil, nil)
+		r.Attempts[0].ObservedInput = &in
+		r.Attempts[0].WorkerAttempt = 1
+	}
+	return s
+}
+
+// Create offline scheduler records before applying substitutions to the claims.
+func measuredJobFixtures(s BenchmarkSuite) []store.JobEvidence {
+	var jobs []store.JobEvidence
+	now := time.Now()
+	for _, r := range s.Runs {
+		a := r.Attempts[0]
+		in := *a.ObservedInput
+		attempt := model.Attempt{Number: 1, FinishedAt: &now, Provider: a.Provider, Model: a.Model, ResolvedEffort: a.Effort, ObservedInput: &in, Cost: a.CostEvidence}
+		switch a.Provider {
+		case "codex":
+			attempt.Codex = &model.CLIRunEvidence{TerminalVerified: true}
+		case "claude":
+			attempt.Claude = &model.CLIRunEvidence{TerminalVerified: true}
+		case "agy":
+			attempt.AGY = &model.AGYRunEvidence{TerminalVerified: true}
+		case "opencode":
+			attempt.OpenCode = &model.OpenCodeRunEvidence{TerminalVerified: true}
+		}
+		if route := a.ObservedRoute; route != nil {
+			attempt.Fingerprint = route.Fingerprint
+			scope := route.Scope
+			attempt.EffectiveScope = &scope
+		}
+		jobs = append(jobs, store.JobEvidence{RunningAudited: true, Job: model.Job{ID: a.JobID, RequestID: a.RequestID, RoutingProfile: model.RoutingProfile(r.Profile), Attempts: []model.Attempt{attempt}}})
+	}
+	return jobs
+}
+
+func TestMeasuredBenchmarkRequiresMatchedWorkerInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*BenchmarkSuite)
+		want   string
+	}{
+		{"recorded attempts", func(*BenchmarkSuite) {}, ""},
+		{"stored failed invocation", func(*BenchmarkSuite) {}, "worker outcome"},
+		{"claimed failed invocation", func(s *BenchmarkSuite) {
+			r := &s.Runs[2]
+			addAcceptanceFailedAttempt(r, 0)
+			r.Attempts[1].WorkerAttempt = 2
+		}, "worker outcome"},
+		{"stored missing terminal", func(*BenchmarkSuite) {}, "worker terminal"},
+		{"corroborated failed retry", func(*BenchmarkSuite) {}, ""},
+		{"substituted attempt", func(s *BenchmarkSuite) { s.Runs[0].Attempts[0].WorkerAttempt++ }, "job/attempt evidence"},
+		{"substituted request", func(s *BenchmarkSuite) { s.Runs[0].Attempts[0].RequestID = "other" }, "job/attempt evidence"},
+		{"reused invocation", func(s *BenchmarkSuite) {
+			r := &s.Runs[2]
+			addAcceptanceFailedAttempt(r, 0)
+			r.Attempts[0].ProviderReply = r.Attempts[1].ProviderReply
+		}, "reused worker attempt"},
+		{"omitted failed attempt", func(*BenchmarkSuite) {}, "unaccounted worker attempt"},
+		{"missing stored receipt", func(*BenchmarkSuite) {}, "different worker cost receipt"},
+		{"unlinked triples", func(*BenchmarkSuite) {}, "worker job evidence required"},
+		{"empty job", func(s *BenchmarkSuite) { s.Runs[0].Attempts[0].JobID = "" }, "missing worker job"},
+		{"missing role", func(s *BenchmarkSuite) { s.Protocol.SamplePlan.RequiredRoles = s.Protocol.SamplePlan.RequiredRoles[:4] }, "pre-registered reasoning"},
+		{"missing failed attempt input", func(s *BenchmarkSuite) {
+			r := &s.Runs[2]
+			addAcceptanceFailedAttempt(r, 0)
+			r.Attempts[0].ObservedInput = nil
+		}, "missing observed worker input"},
+		{"different criteria", func(s *BenchmarkSuite) {
+			s.Runs[1].Attempts[0].ObservedInput.AcceptanceSHA256 = model.Hash([]byte("changed criteria"))
+		}, "different worker inputs"},
+		{"different authorized context", func(s *BenchmarkSuite) {
+			s.Runs[1].Attempts[0].ObservedInput.ContextSHA256 = model.Hash([]byte("changed file"))
+		}, "different worker inputs"},
+		{"no observed input", func(s *BenchmarkSuite) { s.Runs[0].Attempts[0].ObservedInput = nil }, "missing observed worker input"},
+		{"reasoning check missing", func(s *BenchmarkSuite) {
+			for i := range s.Runs {
+				if r := &s.Runs[i]; r.Role == "reasoning" {
+					r.Attempts[0].Verification.CheckResult = nil
+					break
+				}
+			}
+		}, "without passing verification checks"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := measuredInputFixture(t)
+			jobs := measuredJobFixtures(s)
+			if tc.name == "stored failed invocation" {
+				jobs[0].Attempts[0].Code = "EXECUTION_FAILED"
+			}
+			if tc.name == "stored missing terminal" {
+				jobs[0].Attempts[0].Codex = nil
+				jobs[0].Attempts[0].AGY = nil
+				jobs[0].Attempts[0].OpenCode = nil
+			}
+			if tc.name == "corroborated failed retry" {
+				r := &s.Runs[2]
+				addAcceptanceFailedAttempt(r, 0)
+				r.Attempts[1].WorkerAttempt = 2
+				rec := &jobs[2]
+				success := rec.Attempts[0]
+				success.Number = 2
+				rec.Attempts = append(rec.Attempts, success)
+				rec.Attempts[0].Code = "EXECUTION_FAILED"
+			}
+			if tc.name == "missing stored receipt" {
+				jobs[3].Attempts[0].Cost = nil
+			}
+			if tc.name == "omitted failed attempt" {
+				failed := jobs[0].Attempts[0]
+				failed.Number = 2
+				failed.Code = "EXECUTION_FAILED"
+				jobs[0].Attempts = append(jobs[0].Attempts, failed)
+			}
+			if tc.name == "unlinked triples" {
+				jobs = nil
+			}
+			tc.change(&s)
+			report, err := VerifyRoutingBenchmarkAcceptanceWithJobs(s, jobs)
+			if tc.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("want %s, got %v", tc.want, err)
+				}
+			} else if err != nil || report.SuperiorityClaimAllowed || !slices.Contains(report.RolesCovered, "reasoning") {
+				t.Fatalf("unexpected measured fixture verdict: %v", err)
+			}
+		})
+	}
+}
+
+func TestAGYIncludedProfileReceipt(t *testing.T) {
+	suite := measuredInputFixture(t)
+	r := suite.Runs[3]
+	a := &r.Attempts[0]
+	a.Provider, a.Model, a.Account = "agy", "gemini-3.8-flash-medium", "fixture-account"
+	r.QuotaProvenance.Provider, r.QuotaProvenance.Account = a.Provider, a.Account
+	setAcceptanceIncludedEvidence(&r)
+	route := a.CostEvidence.VerifiedRoute
+	route.Adapter, route.Fingerprint = "headless", "dfaf54852553d89ee8f38b54502deb379f9fe3f194c7f7ea5db05466e4c4bd59"
+	*a.ObservedRoute = *route
+	task := model.Task{ExecutionProfile: "analysis", Mode: "read_only", DataClass: "synthetic"}
+	cap := model.Capability{Provider: a.Provider, Model: a.Model, Mode: "headless", AttestedAccount: a.Account, Fingerprint: route.Fingerprint, Profiles: []model.ExecutionProfile{{Name: "analysis", Status: "verified"}}, Cost: a.CostEvidence}
+	if !providers.VerifiedIncludedRoute(cap, task) {
+		t.Fatal("fixture must pass production inclusion check")
+	}
+	conflict := cap
+	conflict.AttestedAccountSHA256 = model.Hash([]byte("other-account"))
+	if providers.ObservedAGYProfile(conflict, task) != nil {
+		t.Fatal("conflicting worker account must not attest profile")
+	}
+	hashed := cap
+	hashed.AttestedAccount = ""
+	hashed.AttestedAccountSHA256 = model.Hash([]byte(cap.AttestedAccount))
+	if !providers.VerifiedIncludedRoute(hashed, task) || providers.ObservedAGYProfile(hashed, task) == nil {
+		t.Fatal("verified hash-bound account lost its scoped profile")
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*model.ScopedExecutionProfile)
+		ok     bool
+	}{
+		{"verified", nil, true}, {"objective only", nil, true}, {"receipt scope bit mismatch", nil, false}, {"missing", nil, false},
+		{"wrong profile", func(p *model.ScopedExecutionProfile) { p.Name = "restricted" }, false},
+		{"pending", func(p *model.ScopedExecutionProfile) { p.Status = "preflight_required" }, false},
+		{"other worker", func(p *model.ScopedExecutionProfile) { p.Route.Model = "gemini-4-argon" }, false},
+		{"other account", func(p *model.ScopedExecutionProfile) { p.Route.Account = "other-account" }, false},
+		{"other scope", func(p *model.ScopedExecutionProfile) { p.Route.Scope.Mode = "patch" }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := measuredInputFixture(t)
+			s.Runs[3] = r
+			attempt := *a
+			cap, task := cap, task
+			if tc.name == "objective only" || tc.name == "receipt scope bit mismatch" {
+				task.ObjectiveOnlyInput = true
+				cost := *cap.Cost
+				receipt := *cost.VerifiedRoute
+				observed := *attempt.ObservedRoute
+				observed.Scope.ObjectiveOnly = true
+				receipt.Scope.ObjectiveOnly = tc.name == "objective only"
+				cost.VerifiedRoute = &receipt
+				cap.Cost = &cost
+				attempt.CostEvidence = &cost
+				attempt.ObservedRoute = &observed
+				s.Runs[3].CostEvidence = &cost
+			}
+			attempt.ObservedAGYProfile = providers.ObservedAGYProfile(cap, task)
+			if tc.name == "missing" {
+				attempt.ObservedAGYProfile = nil
+			}
+			if tc.mutate != nil {
+				tc.mutate(attempt.ObservedAGYProfile)
+			}
+			s.Runs[3].Attempts = []BenchmarkAttempt{attempt}
+			jobs := measuredJobFixtures(s)
+			jobs[3].Attempts[0].ObservedAGYProfile = providers.ObservedAGYProfile(cap, task)
+			_, err := VerifyRoutingBenchmarkAcceptanceWithJobs(s, jobs)
+			row := validRow("agy")
+			row.Profile, row.Account, row.Model, row.Cost = "price", a.Account, a.Model, attempt.CostEvidence
+			row.ObservedAGYProfile, row.ObservedRoute = attempt.ObservedAGYProfile, attempt.ObservedRoute
+			if rowErr := VerifyProviderAcceptanceRow(row); (rowErr == nil) != tc.ok {
+				t.Fatalf("provider receipt accepted=%t: %v", rowErr == nil, rowErr)
+			}
+			if (err == nil) != tc.ok {
+				t.Fatalf("receipt accepted=%t: %v", err == nil, err)
+			}
+		})
 	}
 }

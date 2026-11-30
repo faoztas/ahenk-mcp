@@ -4,6 +4,7 @@
 package store_test
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/faoztas/ahenk-mcp/internal/orchestration"
 	"github.com/faoztas/ahenk-mcp/internal/providers"
 	"github.com/faoztas/ahenk-mcp/internal/store"
+	"modernc.org/sqlite"
 )
 
 func identityConfig(t *testing.T) model.Config {
@@ -57,6 +59,7 @@ func TestSubmissionIdentityReadsLegacyAndRestarts(t *testing.T) {
 			sub := intent(t)
 			e, db := identityEngine(t, cfg)
 			old := sub
+			old.ObjectiveOnly = false // Pre-provenance digest.
 			old.PreferredProvider = "codex"
 			old.PreferredModel = "gpt"
 			old.TargetEffort = "high"
@@ -155,13 +158,121 @@ func TestSubmissionIdentityRollsBackOnAuditWriteFailure(t *testing.T) {
 	if _, err = routedSubmit(e, intent(t)); err == nil {
 		t.Fatal("missing audit error")
 	}
+	assertNoSubmissionRows(t, raw)
+}
+
+func assertNoSubmissionRows(t *testing.T, raw *sql.DB) {
+	t.Helper()
 	for _, table := range []string{"jobs", "audit", "job_routing_audit"} {
 		var count int
 		if err := raw.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil {
 			t.Fatal(err)
 		}
 		if count != 0 {
-			t.Fatalf("after audit failure %s has %d rows", table, count)
+			t.Fatalf("%s has %d rows after failed submission", table, count)
 		}
+	}
+}
+
+func TestSubmissionContextWaitingForConnection(t *testing.T) {
+	for _, route := range []string{"single", "explicit", "auto", "batch", "batch deadline"} {
+		t.Run(route, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e, db := identityEngine(t, identityConfig(t))
+				defer db.Close()
+				defer e.Close()
+				synctest.Wait()
+				raw := db.DBForTest()
+				conn, err := raw.Conn(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				before := raw.Stats().WaitCount
+				sub := intent(t)
+				var ctx context.Context
+				var cancel context.CancelFunc
+				wantErr := context.Canceled
+				if route == "batch deadline" {
+					ctx, cancel = context.WithTimeout(t.Context(), time.Nanosecond)
+					wantErr = context.DeadlineExceeded
+				} else {
+					ctx, cancel = context.WithCancel(t.Context())
+				}
+				defer cancel()
+				result := make(chan error, 1)
+				go func() {
+					var err error
+					switch route {
+					case "single":
+						_, err = e.SubmitRoutedContext(ctx, sub, nil)
+					case "explicit":
+						_, err = e.SubmitRoutedContext(ctx, sub, &model.InitialRoute{SelectedModel: "codex/example"})
+					case "auto":
+						_, _, err = e.SubmitAutoRoutedContext(ctx, sub, "", nil)
+					case "batch", "batch deadline":
+						_, err = e.SubmitBatchContext(ctx, model.Batch{RequestID: sub.RequestID, RepoID: sub.RepoID, Items: []model.Item{{Key: "child", Task: sub.Task}}}, nil)
+					}
+					result <- err
+				}()
+				synctest.Wait()
+				if raw.Stats().WaitCount != before+1 {
+					t.Fatal("submission did not reach the SQLite connection queue")
+				}
+				if route == "batch deadline" {
+					time.Sleep(time.Nanosecond)
+				} else {
+					cancel()
+				}
+				synctest.Wait()
+				select {
+				case err := <-result:
+					if !errors.Is(err, wantErr) {
+						t.Errorf("submission returned %v", err)
+					}
+				default:
+					conn.Close()
+					t.Errorf("submission waited for connection release and returned %v", <-result)
+				}
+				conn.Close()
+				assertNoSubmissionRows(t, raw)
+			})
+		})
+	}
+}
+
+func TestCancellationDuringRoutingAuditRollsBackSubmission(t *testing.T) {
+	e, db := identityEngine(t, identityConfig(t))
+	defer db.Close()
+	defer e.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	raw := db.DBForTest()
+	conn, err := raw.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// At this point in insertion SQLite has already written the job (including
+	// its request identity) and its lifecycle audit within the transaction.
+	err = conn.Raw(func(driverConn any) error {
+		driverConn.(sqlite.HookRegisterer).RegisterPreUpdateHook(func(change sqlite.SQLitePreUpdateData) {
+			if change.TableName == "job_routing_audit" {
+				cancel()
+			}
+		})
+		return nil
+	})
+	conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := intent(t)
+	job, err := e.SubmitRoutedContext(ctx, sub, &model.InitialRoute{SelectedModel: "codex/example"})
+	if job.ID != "" || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled during routing audit: job %q, error %v", job.ID, err)
+	}
+	assertNoSubmissionRows(t, raw)
+	if _, err := e.Submit(sub); err != nil {
+		t.Fatalf("reuse rolled-back request identity: %v", err)
 	}
 }

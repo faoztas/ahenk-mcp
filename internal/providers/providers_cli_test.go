@@ -172,9 +172,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Codex disp
 echo '{"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":25}}'
 exit 0
 `
-	if err := os.WriteFile(mockCodex, []byte(codexScript), 0755); err != nil {
-		t.Fatalf("failed to write mock codex: %v", err)
-	}
+	writeCodexWorkerFixture(t, mockCodex, codexScript)
 
 	// 2. Mock Claude binary
 	mockClaude := filepath.Join(realTemp, "mock_claude")
@@ -229,8 +227,8 @@ exit 0
 	if outCodex.Summary != "Codex dispatched successfully" {
 		t.Errorf("expected 'Codex dispatched successfully', got %q", outCodex.Summary)
 	}
-	if outCodex.Codex.SessionSHA256 != "sess-codex-dispatch" {
-		t.Errorf("expected session sess-codex-dispatch, got %s", outCodex.Codex.SessionSHA256)
+	if outCodex.Codex.SessionSHA256 != model.Hash([]byte("sess-codex-dispatch")) {
+		t.Error("worker evidence must contain the session digest")
 	}
 
 	// Test Claude Run dispatch
@@ -245,8 +243,8 @@ exit 0
 	if outClaude.Summary != "Claude dispatched successfully" {
 		t.Errorf("expected 'Claude dispatched successfully', got %q", outClaude.Summary)
 	}
-	if outClaude.Claude.SessionSHA256 != "sess-claude-dispatch" {
-		t.Errorf("expected session sess-claude-dispatch, got %s", outClaude.Claude.SessionSHA256)
+	if outClaude.Claude.SessionSHA256 != model.Hash([]byte("sess-claude-dispatch")) {
+		t.Error("worker evidence must contain the session digest")
 	}
 }
 
@@ -268,9 +266,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Codex trus
 echo '{"type":"turn.completed","usage":{"input_tokens":60,"output_tokens":30}}'
 exit 0
 `
-	if err := os.WriteFile(mockCodex, []byte(codexScript), 0755); err != nil {
-		t.Fatalf("failed to write mock codex: %v", err)
-	}
+	writeCodexWorkerFixture(t, mockCodex, codexScript)
 
 	mockClaude := filepath.Join(realTemp, "mock_claude")
 	claudeScript := `#!/bin/sh

@@ -74,7 +74,7 @@ func runOpenCodeChild(ctx context.Context, dir, id, objective string, background
 		if err != nil {
 			return err
 		}
-		if len(models) != 1 || !nativeRouteMatches(models[0], id) || !openCodeFreeModels(models)[id] {
+		if len(models) != 1 || !legacyLocalMatches(models, id) {
 			return model.Error("ZERO_COST_UNVERIFIED", "OpenCode child route requires exactly one pinned free model")
 		}
 		if err := o.verifyNative(ctx, models, id, 3); err != nil {
@@ -479,7 +479,9 @@ func openCodeBackgroundNotice(messages []openCodeNativeMessage, child string) (s
 }
 
 func (o openCodeRuntime) verifyChildOwnership(ctx context.Context, parent openCodeNativeSession, child, id string) (bool, error) {
-	var row struct{ Data openCodeNativeSession }
+	var row struct {
+		Data openCodeNativeSession `json:"data"`
+	}
 	if err := o.request(ctx, http.MethodGet, "/api/session/"+child, nil, &row); err != nil {
 		return false, err
 	}

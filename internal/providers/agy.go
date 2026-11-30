@@ -63,9 +63,21 @@ func Family(provider string) string {
 }
 
 func AllowsHandoff(c model.Capability, t model.Task) bool {
-	return c.AuditValidUntil == nil && (t.DataClass == "synthetic" || t.DataClass == model.PrivateSourceData) && (c.Mode == "fixture" ||
-		c.Provider == "opencode" && c.Mode == "tool_free" && t.Mode == "read_only" ||
-		c.Provider == "agy" && AllowsAGYProfile(c, t))
+	if c.AuditValidUntil != nil || t.DataClass != "synthetic" && t.DataClass != model.PrivateSourceData {
+		return false
+	}
+	switch c.Provider {
+	case "codex", "claude":
+		return c.Status == "available" && c.Mode == "cli" && t.DataClass == "synthetic" && t.Mode == "read_only" && t.ExecutionProfile == "review"
+	case "agy":
+		return c.Mode == "headless" && AGYIdentityMatches(c.Model, c.Fingerprint) &&
+			(t.Mode == "read_only" || t.Mode == "patch") && !t.NativeChild && t.FollowUp == "" &&
+			slices.Contains([]string{"", "restricted", "analysis", "review"}, t.ExecutionProfile) && AllowsAGYProfile(c, t)
+	case "opencode":
+		return c.Fingerprint != openCode241Fingerprint && c.Mode == "tool_free" && t.Mode == "read_only"
+	default:
+		return c.Mode == "fixture"
+	}
 }
 
 func agyProfiles() []model.ExecutionProfile {
@@ -76,6 +88,33 @@ func agyProfiles() []model.ExecutionProfile {
 		{Name: "implementation", Status: "disabled", Reason: "WRITER_ISOLATION_UNVERIFIED"},
 		{Name: model.TrustedLocalProfile, Status: "unverified", Reason: "TRUSTED_LOCAL_REPO_OPT_IN_REQUIRED"},
 	}
+}
+
+// ObservedAGYProfile records the selected capability's verified profile. The
+// worker account attestation must independently match the receipt's account.
+func ObservedAGYProfile(c model.Capability, t model.Task) *model.ScopedExecutionProfile {
+	if c.Provider != "agy" || c.Mode != "headless" || !AllowsAGYProfile(c, t) {
+		return nil
+	}
+	account := c.AttestedAccount
+	if c.Cost != nil && c.Cost.Account != "" {
+		account = c.Cost.Account
+	}
+	if account == "" {
+		return nil
+	}
+	if matches, _ := (model.PrivateRoute{ExpectedAccount: account}).AccountMatches(c); !matches {
+		return nil
+	}
+	name := agyExecutionProfile(c, t)
+	for _, p := range c.Profiles {
+		if p.Name == name && p.Status == "verified" {
+			route := model.CostRoute{Provider: c.Provider, Model: c.Model, Adapter: c.Mode,
+				Fingerprint: c.Fingerprint, Account: account, Scope: t.AttemptScope()}
+			return &model.ScopedExecutionProfile{Route: route, Name: name, Status: p.Status, TaskClass: t.TaskClass}
+		}
+	}
+	return nil
 }
 
 func AllowsAGYProfile(c model.Capability, t model.Task) bool {
@@ -112,20 +151,13 @@ func agyExecutionProfile(c model.Capability, t model.Task) string {
 	return name
 }
 
-// AttestAGYAccount resolves the AGY account attestation SHA-256 used by
-// private-source route checks.
-func AttestAGYAccount(ctx context.Context, cfg model.ProviderConfig, dir string) (string, error) {
-	if strings.TrimSpace(cfg.AttestedAccountSHA256) != "" {
-		return strings.TrimSpace(cfg.AttestedAccountSHA256), nil
+// AttestAGYAccount distinguishes an invalid binary from a signed worker whose
+// native /usage response does not identify its signed-in account.
+func AttestAGYAccount(ctx context.Context, cfg model.ProviderConfig, _ string) (string, error) {
+	if _, err := verifyAGY(ctx, cfg); err != nil {
+		return "", err
 	}
-	account := strings.TrimSpace(cfg.AttestedAccount)
-	if account == "" {
-		account = strings.TrimSpace(os.Getenv("AGY_ACCOUNT"))
-	}
-	if account == "" {
-		return "", model.Error("ACCOUNT_ATTESTATION_REQUIRED", "AGY account attestation is required")
-	}
-	return model.Hash([]byte(strings.ToLower(account))), nil
+	return "", model.Error("ACCOUNT_ATTESTATION_REQUIRED", "AGY native usage does not identify the account")
 }
 
 func agyUnverifiedCost() *model.CostEvidence {
@@ -172,7 +204,7 @@ func verifyAGYSignedBinary(ctx context.Context, config model.ProviderConfig) (st
 		return fp, model.Error("BINARY_CHANGED", "AGY executable does not match the audited binary")
 	}
 	if err := exec.CommandContext(ctx, "/usr/bin/codesign", "--verify", "--strict", "-R="+agySignature, config.Path).Run(); err != nil {
-		return fp, model.Error("BINARY_UNVERIFIED", "AGY executable failed signature verification")
+		return fp, signatureCommandError(ctx, err, model.Error("BINARY_UNVERIFIED", "AGY executable failed signature verification"))
 	}
 	return fp, nil
 }
@@ -317,11 +349,12 @@ type AGYPolicy struct {
 }
 
 type AGYResult struct {
-	Model      string
-	Session    string
-	Text       string
-	Structured json.RawMessage
-	Usage      AGYUsage
+	promptWritten bool
+	Model         string
+	Session       string
+	Text          string
+	Structured    json.RawMessage
+	Usage         AGYUsage
 }
 
 type AGYUsage struct {

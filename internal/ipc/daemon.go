@@ -24,6 +24,7 @@ func SocketPath(dir string) string {
 type Daemon struct {
 	listener net.Listener
 	server   *mcp.Server
+	scope    string
 	sockPath string
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -38,6 +39,18 @@ type Daemon struct {
 // StartDaemon removes any stale socket, binds a new one with 0600 permissions,
 // and starts accepting concurrent client connections.
 func StartDaemon(ctx context.Context, stateDir string, server *mcp.Server) (*Daemon, error) {
+	return startDaemon(ctx, stateDir, server, "")
+}
+
+// StartScopedDaemon accepts sessions with matching executable and configuration identity.
+func StartScopedDaemon(ctx context.Context, stateDir string, server *mcp.Server, scope string) (*Daemon, error) {
+	if len(scope) != 64 {
+		return nil, ErrOwnerUnavailable
+	}
+	return startDaemon(ctx, stateDir, server, scope)
+}
+
+func startDaemon(ctx context.Context, stateDir string, server *mcp.Server, scope string) (*Daemon, error) {
 	sockPath := SocketPath(stateDir)
 	if abs, err := filepath.Abs(sockPath); err == nil {
 		sockPath = abs
@@ -59,6 +72,7 @@ func StartDaemon(ctx context.Context, stateDir string, server *mcp.Server) (*Dae
 	d := &Daemon{
 		listener: ln,
 		server:   server,
+		scope:    scope,
 		sockPath: sockPath,
 		ctx:      dctx,
 		cancel:   cancel,
@@ -108,7 +122,15 @@ func (d *Daemon) acceptLoop() {
 				Writer:        conn,
 				MaxLineLength: 512 << 10,
 			}
-			session, err := d.server.Connect(d.ctx, transport, nil)
+			ctx := d.ctx
+			if d.scope != "" {
+				var err error
+				ctx, err = acceptSession(ctx, conn, d.scope)
+				if err != nil {
+					return
+				}
+			}
+			session, err := d.server.Connect(ctx, transport, nil)
 			if err != nil {
 				return
 			}

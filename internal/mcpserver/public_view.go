@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+
+	"github.com/faoztas/ahenk-mcp/internal/model"
 )
 
 // A publicShape lists the fields of a wire record. Nested identity-bearing
@@ -25,7 +27,7 @@ func fields(names string, nested publicShape) publicShape {
 }
 
 var publicCost = fields("documented_cost_protection runtime_cost_protection_verified policy status", publicShape{
-	"verified_route": fields("provider model fingerprint adapter transport endpoint scope", nil),
+	"verified_route": fields("provider model fingerprint adapter transport endpoint scope opencode_catalog_sha256", nil),
 })
 var publicCapability = fields(`opencode_endpoint quality_evidence audit_valid_until audit_latency_ms opencode_transport
 	opencode_catalog_sha256 execution_profiles provider model fp_tier headroom_percent
@@ -42,13 +44,18 @@ var publicDecision = fields(`resolved_effort ranking_reason cost_class profile_s
 	agy_reserve_override warning_codes opencode_transport quota_bucket quota_remaining_percent
 	quota_reset_at controller_remaining_percent fingerprint provider model reason health_scope
 	retry_at estimate_seconds`, publicShape{"cost": publicCost})
-var publicAttempt = fields(`resolved_effort effective_scope opencode_recheck opencode_endpoint retry_hints
+var publicCLI = fields("session_sha256 startup_verified terminal_verified input_tokens output_tokens observed_tools", nil)
+var publicAttempt = fields(`opencode_catalog_sha256 resolved_effort effective_scope opencode_recheck opencode_endpoint retry_hints
 	cooldown_scope agy_weekly_buffer_percent checkpoint resumed_checkpoint checks
-	opencode_transport opencode codex claude handoffs number provider model fingerprint
+	opencode_transport handoffs number provider model fingerprint
 	started_at deadline_at heartbeat_at finished_at code retry_after_ms http_status
 	upstream_status retry_source provider_rate_limit_scope health_scope retry_at
 	rate_limit_suppressed`, publicShape{
-	"cost": publicCost,
+	"cost":   publicCost,
+	"codex":  publicCLI,
+	"claude": publicCLI,
+	"opencode": fields(`native_child session observed_tools model prompt_sent guard_verified terminal_verified
+           native_finish input_tokens output_tokens reasoning_tokens reported_cost`, publicShape{"cost": publicCost}),
 	"agy": fields(`weekly_reserve native_child session profile observed_tools native_finish_observed
 	last_event model advertised_tools permission_mode subscription_quota_verified
 	rejected_step startup_verified terminal_verified prompt_sent input_tokens output_tokens
@@ -97,6 +104,13 @@ func (shape publicShape) project(data json.RawMessage) (json.RawMessage, error) 
 		if !ok {
 			delete(obj, key)
 			continue
+		}
+		if key == "opencode_catalog_sha256" || key == "session_sha256" {
+			var digest string
+			if json.Unmarshal(value, &digest) != nil || !model.ValidSHA256(digest) || key == "opencode_catalog_sha256" && !bytes.Equal(obj["provider"], []byte(`"opencode"`)) {
+				delete(obj, key)
+				continue
+			}
 		}
 		projected, err := child.project(value)
 		if err != nil {
