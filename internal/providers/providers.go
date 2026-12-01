@@ -12,9 +12,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/faoztas/ahenk-mcp/internal/execution"
@@ -22,12 +24,13 @@ import (
 )
 
 type Registry struct {
-	RefreshOpenCode func(context.Context) ([]model.Capability, error)
-	Candidates      []model.Capability
-	agy             model.ProviderConfig
-	codex           model.ProviderConfig
-	claude          model.ProviderConfig
-	cliPaths        map[string]string
+	openCodeBinaries []openCodeBinary
+	RefreshOpenCode  func(context.Context) ([]model.Capability, error)
+	Candidates       []model.Capability
+	agy              model.ProviderConfig
+	codex            model.ProviderConfig
+	claude           model.ProviderConfig
+	cliPaths         map[string]string
 }
 
 var defaultCodexModels = []string{
@@ -80,6 +83,9 @@ func New(c model.Config) Registry {
 		}
 		if p.ID == "opencode" {
 			candidate := openCodeCapability(p)
+			if (candidate.Status == "available" || candidate.Reason == "OPENCODE_CURRENT_CATALOG_REQUIRED") && !slices.ContainsFunc(r.openCodeBinaries, func(b openCodeBinary) bool { return b.path == p.Path }) {
+				r.openCodeBinaries = append(r.openCodeBinaries, openCodeBinary{p.Path, candidate.Fingerprint, candidate.BinaryVersion})
+			}
 			match := slices.IndexFunc(r.Candidates, func(other model.Capability) bool {
 				return other.Provider == candidate.Provider && other.Model == candidate.Model &&
 					model.OpenCodeTransportID(other.OpenCodeTransport) == model.OpenCodeTransportID(candidate.OpenCodeTransport)
@@ -97,6 +103,8 @@ func New(c model.Config) Registry {
 			continue
 		}
 		m := &r.Candidates[i]
+		*m = model.Capability{Provider: "agy", Status: "unverified", Mode: "headless", Speed: "fast", Reason: "ZERO_COST_UNVERIFIED", Profiles: agyProfiles(), Cost: agyUnverifiedCost()}
+		r.agy = model.ProviderConfig{}
 		m.Model = p.Model
 		if p.Speed != "" {
 			m.Speed = p.Speed
@@ -118,19 +126,29 @@ func New(c model.Config) Registry {
 			m.Reason = "BINARY_CHANGED"
 			continue
 		}
-		if p.ID == "agy" && p.ExpectedBinarySHA256 == fp && fp == agy154Fingerprint {
-			m.Reason = "AGY_EXECUTION_BINARY_UNVERIFIED"
-		}
-		if p.ID == "agy" && p.EnableSynthetic && AGYWorkerIdentityMatches(p.Model, fp) &&
-			p.ExpectedBinarySHA256 == fp {
+		if p.ID == "agy" && p.EnableSynthetic && AGYWorkerIdentityMatches(p.Model, fp) {
+			// Bind this registry to the observed executable, including unpinned configurations.
+			p.ExpectedBinarySHA256 = fp
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, err := verifyAGY(ctx, p)
+			if err == nil {
+				m.BinaryVersion = observedBinaryVersion(ctx, p.Path)
+				err = verifyCLIBinary(p.Path, fp)
+			}
+			cancel()
+			if err != nil {
+				m.Reason = "BINARY_UNVERIFIED"
+				continue
+			}
 			r.agy = p
 			m.Status = "available"
 			m.Reason = "AGY_SYNTHETIC_PREFLIGHT_REQUIRED"
 			m.Profiles[0].Status, m.Profiles[0].Reason = "preflight_required", "AGY_AGENT_AND_PERMISSION_CHECK_AT_DISPATCH"
 			profiles := []int{1}
-			m.Profiles[4].Status = "preflight_required"
-			if AGYIdentityMatches(p.Model, fp) {
+			if agyTrustedProfile(p.Model, fp) {
 				m.Profiles[4].Status = "preflight_required"
+			}
+			if AGYIdentityMatches(p.Model, fp) {
 				profiles = append(profiles, 2)
 			}
 			for _, i := range profiles {
@@ -184,9 +202,20 @@ func New(c model.Config) Registry {
 			}
 		}
 	}
-	if slices.ContainsFunc(c.Providers, refreshableConfig) {
+	if len(r.openCodeBinaries) > 0 {
 		cfg := slices.Clone(c.Providers)
-		r.RefreshOpenCode = func(ctx context.Context) ([]model.Capability, error) { return refreshOpenCode(ctx, cfg) }
+		binaries := r.openCodeBinaries
+		r.RefreshOpenCode = func(ctx context.Context) ([]model.Capability, error) {
+			var rows []model.Capability
+			for _, b := range binaries {
+				candidates, err := refreshOpenCode(ctx, b, cfg)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, candidates...)
+			}
+			return rows, nil
+		}
 	}
 	r.addAuditedModels(c.ModelAudit, time.Now().UTC())
 	for i := range r.Candidates {
@@ -274,21 +303,23 @@ func (r *Registry) configureCLI(p model.ProviderConfig) {
 	}
 
 	fp, err := Fingerprint(canonicalPath)
-	if err != nil {
-		if p.Model != "" {
-			match := slices.IndexFunc(r.Candidates, func(other model.Capability) bool {
-				return other.Provider == provider && other.Model == p.Model
-			})
-			if match < 0 {
-				r.Candidates = append(r.Candidates, model.Capability{
-					Provider: provider,
-					Model:    p.Model,
-					Status:   "disabled",
-					Reason:   "BINARY_UNAVAILABLE",
-					Mode:     "cli",
-					Speed:    speed,
-				})
+	if err != nil || p.ExpectedBinarySHA256 != "" && p.ExpectedBinarySHA256 != fp {
+		reason := "BINARY_UNAVAILABLE"
+		if err == nil {
+			reason = "BINARY_CHANGED"
+		}
+		seen := false
+		for i := range r.Candidates {
+			c := &r.Candidates[i]
+			if c.Provider != provider || (p.Model != "" && c.Model != p.Model) || (p.Model == "" && r.cliPaths[provider+"\x00"+c.Model] != "") {
+				continue
 			}
+			c.Status, c.Reason, c.Fingerprint = "disabled", reason, fp
+			c.AttestedAccount, c.AttestedAccountSHA256 = "", ""
+			seen = true
+		}
+		if !seen && p.Model != "" {
+			r.Candidates = append(r.Candidates, model.Capability{Provider: provider, Model: p.Model, Mode: "cli", Status: "disabled", Reason: reason, Fingerprint: fp, Speed: speed})
 		}
 		return
 	}
@@ -308,7 +339,7 @@ func (r *Registry) configureCLI(p model.ProviderConfig) {
 		if r.Candidates[idx].Provider != provider || !slices.Contains(defaults, r.Candidates[idx].Model) {
 			continue
 		}
-		if r.Candidates[idx].Status != "available" {
+		if r.Candidates[idx].Status != "available" && r.Candidates[idx].Reason != "BINARY_CHANGED" {
 			r.Candidates[idx].Status = "available"
 			r.Candidates[idx].Reason = availReason
 			r.Candidates[idx].Fingerprint = fp
@@ -355,10 +386,7 @@ func (r *Registry) configureCLI(p model.ProviderConfig) {
 		if p.Model != "" && candidate.Model != p.Model || p.Model == "" && r.cliPaths[provider+"\x00"+candidate.Model] != "" {
 			continue
 		}
-		candidate.AttestedAccount, candidate.AttestedAccountSHA256 = "", ""
-		if p.ExpectedBinarySHA256 == "" || p.ExpectedBinarySHA256 == fp {
-			candidate.AttestedAccount, candidate.AttestedAccountSHA256 = p.AttestedAccount, p.AttestedAccountSHA256
-		}
+		candidate.AttestedAccount, candidate.AttestedAccountSHA256 = p.AttestedAccount, p.AttestedAccountSHA256
 	}
 }
 
@@ -385,18 +413,6 @@ func openCodeCapability(p model.ProviderConfig) model.Capability {
 	if p.AttestedAccount != "" {
 		c.OpenCodeAccount = p.AttestedAccount
 	}
-	if p.ExpectedBinarySHA256 == openCode241Fingerprint {
-		// Refresh publishes the concrete route only after both catalogs agree.
-		c.Reason = "OPENCODE_CURRENT_CATALOG_REQUIRED"
-		if !currentConfig(p) {
-			c.Reason = "OPENCODE_TRANSPORT_UNVERIFIED"
-		}
-		return c
-	}
-	if !openCodeTransportMatches(c.Model, c.OpenCodeTransport) {
-		c.Reason = "OPENCODE_TRANSPORT_UNVERIFIED"
-		return c
-	}
 	if p.Path == "" {
 		return c
 	}
@@ -410,12 +426,23 @@ func openCodeCapability(p model.ProviderConfig) model.Capability {
 		c.Reason = "BINARY_CHANGED"
 		return c
 	}
-	if p.EnableSynthetic && p.Path == openCodePath && OpenCodeIdentityMatches(p.Model, fp) && p.ExpectedBinarySHA256 == fp {
-		c.Status = "available"
-		c.Reason = "SYNTHETIC_READ_ONLY_PRICE_CHECK_AT_DISPATCH"
-		if c.Model == openCodeLongCatModel {
-			c.OpenCodeCatalogSHA256 = openCodeLongCatCatalogSHA256
+	if !p.EnableSynthetic {
+		return c
+	}
+	legacy := fp == openCodeFingerprint && OpenCodeIdentityMatches(p.Model, fp) && openCodeTransportMatches(p.Model, p.OpenCodeTransport)
+	if currentConfig(p) || legacy {
+		c.BinaryVersion = observedBinaryVersion(context.Background(), p.Path)
+		if err := verifyCLIBinary(p.Path, fp); err != nil {
+			c.Reason = "BINARY_CHANGED"
+			return c
 		}
+		c.Reason = "OPENCODE_CURRENT_CATALOG_REQUIRED"
+		if legacy {
+			c.Status = "available"
+			c.Reason = "SYNTHETIC_READ_ONLY_PRICE_CHECK_AT_DISPATCH"
+		}
+	} else {
+		c.Reason = "OPENCODE_TRANSPORT_UNVERIFIED"
 	}
 	return c
 }
@@ -426,7 +453,7 @@ func Fingerprint(path string) (string, error) {
 	if err != nil || !filepath.IsAbs(path) || real != filepath.Clean(path) {
 		return "", errors.New("binary path must be canonical")
 	}
-	f, err := os.Open(real)
+	f, err := os.OpenFile(real, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", err
 	}
@@ -435,7 +462,8 @@ func Fingerprint(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 || st.Size() > 512<<20 {
+	owner := st.Sys().(*syscall.Stat_t).Uid
+	if owner != 0 && owner != uint32(os.Geteuid()) || st.Mode().Perm()&0022 != 0 || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 || st.Size() > 512<<20 {
 		return "", errors.New("not a bounded executable file")
 	}
 	h, err := hashReader(f)
@@ -443,7 +471,7 @@ func Fingerprint(path string) (string, error) {
 		return "", err
 	}
 	after, err := os.Stat(real)
-	if err != nil || !os.SameFile(st, after) || st.ModTime() != after.ModTime() || st.Size() != after.Size() {
+	if err != nil || !os.SameFile(st, after) || st.ModTime() != after.ModTime() || st.Size() != after.Size() || st.Mode() != after.Mode() || owner != after.Sys().(*syscall.Stat_t).Uid {
 		return "", errors.New("binary changed during inspection")
 	}
 	return h, nil
@@ -500,7 +528,7 @@ func AllowsTrustedLocal(c model.Capability) bool {
 	case "codex", "claude":
 		return true
 	case "agy":
-		return c.AuditValidUntil == nil && AGYWorkerIdentityMatches(c.Model, c.Fingerprint)
+		return c.AuditValidUntil == nil && agyTrustedProfile(c.Model, c.Fingerprint)
 	case "opencode":
 		return c.OpenCodeTransport == model.OpenCodeNativeReadAsk && c.Model == openCodeNativeModel && c.Fingerprint == openCodeFingerprint &&
 			OpenCodeIdentityMatches(c.Model, c.Fingerprint)
@@ -525,11 +553,14 @@ func (r Registry) RunTrustedLocal(ctx context.Context, dir, work string, c model
 		}
 		return r.runScopedCLI(ctx, dir, work, c, t, nil, writePaths, nil, SandboxModeWorkspaceWrite)
 	case "agy":
+		if err := r.checkAGYSelection(c); err != nil {
+			return execution.FixtureInput{}, err
+		}
 		// Non-CLI provider: agy encodes effort in the model slug (e.g. -low/-medium/-high) and takes no separate effort flag.
 		return superviseAGY(ctx, dir, agyRequest{Config: r.agy, Task: t, Worktree: work, WritePaths: writePaths})
 	default:
 		// Non-CLI provider (opencode): tool-free/native JSON transport has no reasoning-effort parameter.
-		return runOpenCodeTrusted(ctx, dir, work, c, t, writePaths)
+		return runOpenCodeTrusted(ctx, dir, work, r.openCodeBinary(c), c, t, writePaths)
 	}
 }
 
@@ -539,7 +570,26 @@ func AllowsNativeChild(c model.Capability, t model.Task) bool {
 }
 
 func AllowsContinuation(c model.Capability, t model.Task) bool {
-	return t.FollowUp == "" || c.Provider == "agy" || c.Provider == "opencode" && c.OpenCodeTransport == model.OpenCodeNativeReadAsk && c.Fingerprint != openCode241Fingerprint
+	return t.FollowUp == "" || c.Provider == "agy" && AGYIdentityMatches(c.Model, c.Fingerprint) || c.Provider == "opencode" && c.OpenCodeTransport == model.OpenCodeNativeReadAsk && c.Fingerprint == openCodeFingerprint
+}
+
+func (r Registry) checkAGYSelection(c model.Capability) error {
+	if !model.ValidSHA256(c.Fingerprint) || r.agy.ExpectedBinarySHA256 != c.Fingerprint {
+		return model.Error("BINARY_CHANGED", "AGY selection differs from the discovered executable")
+	}
+	if c.AuditValidUntil == nil && c.Model != r.agy.Model {
+		return model.Error("MODEL_UNVERIFIED", "AGY selection differs from the configured model")
+	}
+	return nil
+}
+
+func (r Registry) openCodeBinary(c model.Capability) openCodeBinary {
+	for _, b := range r.openCodeBinaries {
+		if b.fingerprint == c.Fingerprint {
+			return b
+		}
+	}
+	return openCodeBinary{}
 }
 
 // RunPrivate accepts only the exact audited routes approved by the local operator.
@@ -561,10 +611,10 @@ func (r Registry) RunPrivate(ctx context.Context, dir string, c model.Capability
 	if c.Mode == "fixture" {
 		return r.runFixture(ctx, dir, c, t, files, handoffs)
 	}
-	if !OpenCodeIdentityMatches(c.Model, c.Fingerprint) || !openCodeTransportMatches(c.Model, c.OpenCodeTransport) {
+	if c.Provider != "opencode" || c.Mode != "tool_free" || !OpenCodeIdentityMatches(c.Model, c.Fingerprint) || !openCodeTransportMatches(c.Model, c.OpenCodeTransport) {
 		return execution.FixtureInput{}, model.GateError("PRIVATE_SOURCE_ROUTE_DENIED", "BINARY_CHANGED", "OpenCode private route did not match the approved worker", "reverify_opencode_binary_sha256")
 	}
-	return runOpenCode(ctx, dir, c, t, files, handoffs, grant)
+	return runOpenCode(ctx, dir, r.openCodeBinary(c), c, t, files, handoffs, grant)
 }
 
 func (r Registry) Run(ctx context.Context, dir string, c model.Capability, t model.Task, contextFiles map[string]string, handoffs []model.Handoff) (execution.FixtureInput, error) {
@@ -613,6 +663,9 @@ func (r Registry) RunInWorkspace(ctx context.Context, dir, work string, c model.
 		if c.Status != "available" || !r.agy.EnableSynthetic {
 			return execution.FixtureInput{}, model.Error("ZERO_COST_UNVERIFIED", "AGY synthetic preflight is unavailable")
 		}
+		if err := r.checkAGYSelection(c); err != nil {
+			return execution.FixtureInput{}, err
+		}
 		if !AllowsAGYProfile(c, t) {
 			return execution.FixtureInput{}, model.Error("AGY_PROFILE_UNVERIFIED", "AGY task requires an unverified profile")
 		}
@@ -626,7 +679,7 @@ func (r Registry) RunInWorkspace(ctx context.Context, dir, work string, c model.
 	if c.Provider == "opencode" && c.Status == "available" && c.Mode == "tool_free" &&
 		(c.OpenCodeAccount == "" || c.OpenCodeAccount == model.OpenCodeAnonymous) && OpenCodeIdentityMatches(c.Model, c.Fingerprint) &&
 		openCodeRouteTransport(c) {
-		return runOpenCode(ctx, dir, c, t, contextFiles, handoffs, nil)
+		return runOpenCode(ctx, dir, r.openCodeBinary(c), c, t, contextFiles, handoffs, nil)
 	}
 	if c.Mode != "fixture" || c.Status != "available" {
 		return execution.FixtureInput{}, model.Error("POLICY_DENIED", "live execution requires verified permission and cost evidence")
@@ -805,4 +858,33 @@ func FreeRouteIdentity(c model.Capability) bool {
 	return c.Provider == "opencode" && c.Mode == "tool_free" && OpenCodeIdentityMatches(c.Model, c.Fingerprint) &&
 		accountMatches && c.OpenCodeAccount == model.OpenCodeAnonymous && c.OpenCodeEndpoint == model.OpenCodeFreeEndpoint &&
 		openCodeRouteTransport(c)
+}
+
+// Version is optional provenance. Only expose a bounded version token from the
+// trusted CLI in an empty workspace with provider credentials and updates disabled.
+var cliVersionToken = regexp.MustCompile(`^(?:[A-Za-z][A-Za-z0-9_-]* )?v?([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[-+][0-9A-Za-z.+-]+)?)$`)
+
+func observedBinaryVersion(ctx context.Context, path string) string {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	dir, err := os.MkdirTemp("", "ahenk-version-")
+	if err != nil {
+		return ""
+	}
+	defer os.RemoveAll(dir)
+	cmd := exec.CommandContext(ctx, path, "--version")
+	cmd.Dir = dir
+	cmd.Env = []string{"HOME=" + dir, "TMPDIR=" + dir, "PATH=/usr/bin:/bin", "LC_ALL=C", "AGY_CLI_DISABLE_AUTO_UPDATE=true", "OPENCODE_DISABLE_AUTOUPDATE=true"}
+	var out execution.Limited
+	out.Limit = 128
+	cmd.Stdout = struct{ io.Writer }{&out}
+	cmd.WaitDelay = time.Second
+	if cmd.Run() != nil || len(out.Bytes()) >= out.Limit {
+		return ""
+	}
+	match := cliVersionToken.FindStringSubmatch(strings.TrimSpace(string(out.Bytes())))
+	if match == nil {
+		return ""
+	}
+	return match[1]
 }

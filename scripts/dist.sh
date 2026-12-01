@@ -4,8 +4,13 @@
 
 set -eu
 umask 022
-export GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 GOWORK=off
-name=ahenk-darwin-amd64
+arch=${1-amd64}
+case "$arch" in
+    amd64|arm64) ;;
+    *) printf 'Unsupported macOS architecture %s. Expected amd64 or arm64.\n' "$arch" >&2; exit 1 ;;
+esac
+export GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 GOWORK=off
+name=ahenk-darwin-$arch
 
 # Stage beside the final archive so a failed build cannot replace it.
 test ! -L dist

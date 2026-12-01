@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const Version = "0.3.0-beta.1"
+const Version = "0.7.0"
 
 const (
 	Created     = "CREATED"
@@ -765,6 +765,7 @@ func (r Repo) PolicyDigest() string {
 }
 
 type ProviderConfig struct {
+	BinarySHA256          string   `json:"binary_sha256,omitempty"`
 	OpenCodeTransport     string   `json:"opencode_transport,omitempty"`
 	EnableSynthetic       bool     `json:"enable_synthetic,omitempty"`
 	ID                    string   `json:"id"`
@@ -829,7 +830,17 @@ func LoadConfig(name string) (Config, error) {
 	if digest, err := hex.DecodeString(c.CodexBarBinarySHA256); c.CodexBarBinarySHA256 != "" && (err != nil || len(digest) != sha256.Size) {
 		return c, fmt.Errorf("invalid CodexBar binary pin")
 	}
-	for _, p := range c.Providers {
+	for i := range c.Providers {
+		p := &c.Providers[i]
+		if p.BinarySHA256 != "" {
+			if p.ExpectedBinarySHA256 != "" && p.ExpectedBinarySHA256 != p.BinarySHA256 {
+				return c, fmt.Errorf("conflicting provider binary pins")
+			}
+			p.ExpectedBinarySHA256, p.BinarySHA256 = p.BinarySHA256, ""
+		}
+		if p.ExpectedBinarySHA256 != "" && !ValidSHA256(p.ExpectedBinarySHA256) {
+			return c, fmt.Errorf("invalid provider binary pin")
+		}
 		if p.OpenCodeTransport != "" && (p.ID != "opencode" ||
 			p.OpenCodeTransport != OpenCodeStateless && p.OpenCodeTransport != OpenCodeNativeReadAsk) {
 			return c, fmt.Errorf("invalid OpenCode transport")
@@ -1268,6 +1279,7 @@ type ScopedExecutionProfile struct {
 }
 
 type Attempt struct {
+	BinaryVersion         string                   `json:"binary_version,omitempty"`
 	ObservedInput         *WorkerInputDigest       `json:"observed_input,omitempty"`
 	ObservedAGYProfile    *ScopedExecutionProfile  `json:"observed_agy_profile,omitempty"`
 	OpenCodeCatalogSHA256 string                   `json:"opencode_catalog_sha256,omitempty"`
@@ -1568,6 +1580,7 @@ type ExecutionProfile struct {
 }
 
 type Capability struct {
+	BinaryVersion         string             `json:"binary_version,omitempty"`
 	AttestedAccount       string             `json:"attested_account,omitempty"`
 	AttestedAccountSHA256 string             `json:"attested_account_sha256,omitempty"`
 	OpenCodeEndpoint      string             `json:"opencode_endpoint,omitempty"`

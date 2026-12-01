@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -84,7 +85,7 @@ func TestOpenCodeNativeGuardAndPrompt(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			task := model.Task{Mode: "read_only", DataClass: "synthetic"}
-			capability, out, err := runNativeReceiptFixture(t, tc, task)
+			capability, out, err := runNativeReceiptFixture(t, fixtureOpenCodeBinary, tc, task)
 			if tc.failure != "" {
 				var fault *model.Fault
 				if !errors.As(err, &fault) || fault.Code != tc.failure || out.Summary != "" || out.OpenCode == nil || out.OpenCode.TerminalVerified || out.OpenCode.Cost != nil {
@@ -113,17 +114,18 @@ func TestOpenCodeNativeGuardAndPrompt(t *testing.T) {
 // Keep the cross-package replay fixture identical to the receipt produced by
 // the real native adapter running against the in-memory transport.
 func TestOpenCodeNativeReceiptFixture(t *testing.T) {
-	c, out, err := runNativeReceiptFixture(t, nativeReceiptCase{wantPrompts: 1}, model.Task{Mode: "read_only", DataClass: "synthetic", ExecutionProfile: "analysis"})
+	wantCandidate, wantOutput := providerfixture.NativeReceipt(t)
+	binary := openCodeBinary{path: openCodePath, fingerprint: wantCandidate.Fingerprint, version: wantCandidate.BinaryVersion}
+	c, out, err := runNativeReceiptFixture(t, binary, nativeReceiptCase{wantPrompts: 1}, model.Task{Mode: "read_only", DataClass: "synthetic", ExecutionProfile: "analysis"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantCandidate, wantOutput := providerfixture.NativeReceipt(t)
 	if !reflect.DeepEqual(c, wantCandidate) || !reflect.DeepEqual(out, wantOutput) {
 		t.Fatal("replay fixture differs from the native catalog admission or terminal receipt")
 	}
 }
 
-func runNativeReceiptFixture(t *testing.T, tc nativeReceiptCase, task model.Task) (model.Capability, execution.FixtureInput, error) {
+func runNativeReceiptFixture(t *testing.T, binary openCodeBinary, tc nativeReceiptCase, task model.Task) (model.Capability, execution.FixtureInput, error) {
 	t.Helper()
 	const id = "big-pickle"
 	const dir = "/private/tmp/ahenk-native-fixture"
@@ -218,11 +220,11 @@ func runNativeReceiptFixture(t *testing.T, tc nativeReceiptCase, task model.Task
 	if err := json.Unmarshal([]byte(strings.ReplaceAll(localFixture, "candidate", id)), &candidate); err != nil {
 		t.Fatal(err)
 	}
-	cfg := model.ProviderConfig{ID: "opencode", Path: openCodePath, EnableSynthetic: true, ExpectedBinarySHA256: measured241, OpenCodeTransport: model.OpenCodeNativeReadAsk}
+	cfg := model.ProviderConfig{ID: "opencode", Path: openCodePath, EnableSynthetic: true, OpenCodeTransport: model.OpenCodeNativeReadAsk}
 	rows := []openCodeCatalogModel{candidate}
-	capability := snapshot.routes(rows, []model.ProviderConfig{cfg})[0]
+	capability := snapshot.routes(binary, rows, []model.ProviderConfig{cfg})[0]
 
-	runtime.fingerprint = measured241
+	runtime.fingerprint = binary.fingerprint
 	out, err := runtime.runCurrentNative(t.Context(), snapshot, rows, capability, task, prompt)
 	wantInterrupts := 0
 	if tc.wantPrompts == 1 && tc.failure != "" {
@@ -718,4 +720,19 @@ func replaceOpenCodeChildFixture(t *testing.T, value, before, after string) stri
 		t.Fatalf("fixture does not contain %q", before)
 	}
 	return strings.Replace(value, before, after, 1)
+}
+
+func TestNativePromptRechecksSelectedExecutable(t *testing.T) {
+	path := writeVersionFixture(t, "2.5.0", "exit 1\n")
+	fp, err := Fingerprint(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := openCodeRuntime{path: path, fingerprint: fp, url: "http://127.0.0.1", http: &http.Client{Transport: openCodeNativeTestTransport(func(*http.Request) (*http.Response, error) { return nil, errors.New("unexpected prompt") })}}
+	if err = os.WriteFile(path, []byte("#!/bin/sh\nexit 2\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = runtime.sendNativePrompt(t.Context(), "/session", "model", "id", "fixture"); !cliTestFault(err, "BINARY_CHANGED") {
+		t.Fatalf("prompt after preflight drift: %v", err)
+	}
 }

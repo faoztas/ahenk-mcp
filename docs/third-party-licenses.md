@@ -2,7 +2,7 @@
 
 Ahenk MCP source is licensed under Apache-2.0. The Go toolchain and linked modules remain under their upstream licenses. The project source tree does not vendor those modules, and the release does not include provider CLI executables.
 
-`make dist` builds the Intel macOS executable and creates `dist/ahenk-darwin-amd64.tar.gz`. The archive includes the project's complete `LICENSE`, this inventory, and original upstream legal files under `licenses/`. The packager identifies dependencies using the binary's target package graph and copies legal files from each package's directory ancestry, including the Go toolchain and its bundled packages. Use `go version -m ahenk` to inspect the executable's module versions.
+`make dist` builds `dist/ahenk-darwin-amd64.tar.gz` for Intel macOS. `make dist DIST_ARCH=arm64` builds `dist/ahenk-darwin-arm64.tar.gz` for Apple Silicon. Each archive includes the project's complete `LICENSE`, this inventory, and original upstream legal files under `licenses/`. The packager identifies dependencies using each binary's target package graph and copies legal files from each package's directory ancestry, including the Go toolchain and its bundled packages. Use `go version -m ahenk` to inspect an executable's module versions.
 
 | Component | Upstream terms represented in the archive |
 | --- | --- |

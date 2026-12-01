@@ -70,12 +70,10 @@ func auditModels(args []string) error {
 			collected <- observation{rows, err}
 		}()
 	}
-	if slices.ContainsFunc(cfg.Providers, func(p model.ProviderConfig) bool {
-		return p.ID == "opencode" && p.EnableSynthetic && providers.OpenCodeIdentityMatches(p.Model, p.ExpectedBinarySHA256)
-	}) {
+	if i := slices.IndexFunc(cfg.Providers, func(p model.ProviderConfig) bool { return p.ID == "opencode" && p.EnableSynthetic && p.Path != "" }); i >= 0 {
 		count++
 		go func() {
-			rows, err := providers.AuditOpenCode(ctx, *live, cooldown, previous.Models)
+			rows, err := providers.AuditOpenCode(ctx, cfg.Providers[i], *live, cooldown, previous.Models)
 			collected <- observation{rows, err}
 		}()
 	}

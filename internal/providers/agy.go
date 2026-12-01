@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	strict "encoding/json/v2"
 	"io"
 	"net/url"
 	"os"
@@ -22,7 +23,6 @@ import (
 )
 
 const (
-	agy151Fingerprint = "1f72c9a1c29b768fedd6d33150ebe5baa0f0692242c6286bd1669a1d183ec2d9"
 	agy153Fingerprint = "dfaf54852553d89ee8f38b54502deb379f9fe3f194c7f7ea5db05466e4c4bd59"
 	agy154Fingerprint = "80abff019289adf481215c544da080d6d5a31d2ef1af4cea1e42fa9aeb673e22"
 	agySignature      = `anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV"`
@@ -34,13 +34,14 @@ func AGYIdentityMatches(modelID, fingerprint string) bool {
 	return modelID == agySyntheticModel && fingerprint == agy153Fingerprint
 }
 
-// AGYWorkerIdentityMatches identifies the signed base worker binaries.
-// Profile admission and evidence are checked separately for each version.
+// A digest identifies the worker. Signature, quota and profile checks establish admission.
 func AGYWorkerIdentityMatches(modelID, fingerprint string) bool {
-	if AGYModelFamily(modelID) == "" {
-		return false
-	}
-	return fingerprint == agy153Fingerprint || fingerprint == agy154Fingerprint
+	return model.ValidID(modelID) && AGYModelFamily(modelID) != "" && model.ValidSHA256(fingerprint)
+}
+
+// Historical writer evidence applies only to the binary and model that produced it.
+func agyTrustedProfile(modelID, fp string) bool {
+	return modelID == agySyntheticModel && (fp == agy153Fingerprint || fp == agy154Fingerprint)
 }
 
 func Family(provider string) string {
@@ -74,7 +75,7 @@ func AllowsHandoff(c model.Capability, t model.Task) bool {
 			(t.Mode == "read_only" || t.Mode == "patch") && !t.NativeChild && t.FollowUp == "" &&
 			slices.Contains([]string{"", "restricted", "analysis", "review"}, t.ExecutionProfile) && AllowsAGYProfile(c, t)
 	case "opencode":
-		return c.Fingerprint != openCode241Fingerprint && c.Mode == "tool_free" && t.Mode == "read_only"
+		return c.Fingerprint == openCodeFingerprint && c.Mode == "tool_free" && t.Mode == "read_only"
 	default:
 		return c.Mode == "fixture"
 	}
@@ -118,11 +119,14 @@ func ObservedAGYProfile(c model.Capability, t model.Task) *model.ScopedExecution
 }
 
 func AllowsAGYProfile(c model.Capability, t model.Task) bool {
-	if c.Fingerprint == agy154Fingerprint && t.ExecutionProfile != model.TrustedLocalProfile &&
+	if c.Fingerprint != "" && !AGYIdentityMatches(c.Model, c.Fingerprint) && t.ExecutionProfile != model.TrustedLocalProfile &&
 		(t.Mode != "read_only" || t.ExecutionProfile == "review") {
 		return false
 	}
 	name := agyExecutionProfile(c, t)
+	if name == model.TrustedLocalProfile && !agyTrustedProfile(c.Model, c.Fingerprint) {
+		return false
+	}
 	if t.DataClass != "synthetic" || (name == "analysis" || name == "review") && t.Mode != "read_only" {
 		return false
 	}
@@ -181,6 +185,7 @@ func agyArgs(modelID, work string) ([]string, error) {
 }
 
 type AGYProbe struct {
+	BinaryVersion   string              `json:"binary_version,omitempty"`
 	Fingerprint     string              `json:"fingerprint"`
 	Model           string              `json:"model"`
 	UsageCommand    bool                `json:"usage_command_succeeded"`
@@ -192,27 +197,35 @@ type AGYProbe struct {
 }
 
 func verifyAGY(ctx context.Context, config model.ProviderConfig) (string, error) {
-	if config.ID != "agy" || (config.ExpectedBinarySHA256 != agy151Fingerprint && config.ExpectedBinarySHA256 != agy153Fingerprint && config.ExpectedBinarySHA256 != agy154Fingerprint) {
-		return "", model.Error("BINARY_UNVERIFIED", "AGY requires a supported pinned distribution")
+	if config.ID != "agy" {
+		return "", model.Error("BINARY_UNVERIFIED", "AGY requires the native provider")
 	}
 	return verifyAGYSignedBinary(ctx, config)
 }
 
 func verifyAGYSignedBinary(ctx context.Context, config model.ProviderConfig) (string, error) {
 	fp, err := Fingerprint(config.Path)
-	if err != nil || fp != config.ExpectedBinarySHA256 {
+	if err != nil {
+		return "", model.Error("BINARY_UNVERIFIED", "AGY executable is unavailable or untrusted")
+	}
+	if config.ExpectedBinarySHA256 != "" && fp != config.ExpectedBinarySHA256 {
 		return fp, model.Error("BINARY_CHANGED", "AGY executable does not match the audited binary")
 	}
-	if err := exec.CommandContext(ctx, "/usr/bin/codesign", "--verify", "--strict", "-R="+agySignature, config.Path).Run(); err != nil {
+	if err := exec.CommandContext(ctx, codesignBin, "--verify", "--strict", "-R="+agySignature, config.Path).Run(); err != nil {
 		return fp, signatureCommandError(ctx, err, model.Error("BINARY_UNVERIFIED", "AGY executable failed signature verification"))
 	}
-	return fp, nil
+	return fp, verifyCLIBinary(config.Path, fp)
 }
 
 // ProbeAGY calls the local /usage command without model inference. Its
 // subscription windows do not attest the effective headless credit setting.
 func ProbeAGY(ctx context.Context, config model.ProviderConfig, dir string) (AGYProbe, error) {
-	return probeAGY(ctx, config, dir, false)
+	out, err := probeAGY(ctx, config, dir, false)
+	if err != nil {
+		return out, err
+	}
+	out.BinaryVersion = observedBinaryVersion(ctx, config.Path)
+	return out, verifyCLIBinary(config.Path, out.Fingerprint)
 }
 
 func probeAGY(ctx context.Context, config model.ProviderConfig, dir string, audited bool) (AGYProbe, error) {
@@ -222,6 +235,7 @@ func probeAGY(ctx context.Context, config model.ProviderConfig, dir string, audi
 	}
 	fp, err := verifyAGY(ctx, config)
 	out.Fingerprint = fp
+	config.ExpectedBinarySHA256 = fp
 	if err != nil {
 		return out, err
 	}
@@ -249,19 +263,26 @@ func probeAGY(ctx context.Context, config model.ProviderConfig, dir string, audi
 		out.Reason, out.AdmissionReason = code, code
 		return out, nil
 	}
-	usage, ok := decodeAGYUsage(stdout, now)
+	usage, ok := decodeAGYUsage(stdout, now, config.Model)
 	if err != nil || !ok {
-		if agyFailure(string(stdout)) == "AUTH_REQUIRED" {
+		var response struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(stdout, &response)
+		switch {
+		case agyFailure(string(stdout)) == "AUTH_REQUIRED":
 			out.Reason, out.AdmissionReason = "AUTH_REQUIRED", "AUTH_REQUIRED"
+		case strings.Contains(strings.ToLower(response.Error), "invalid model") || strings.Contains(strings.ToLower(response.Error), "invalid --model"):
+			out.Reason, out.AdmissionReason = "MODEL_UNAVAILABLE", "MODEL_UNAVAILABLE"
 		}
 		return out, nil
 	}
 	out.UsageCommand, out.Quotas = true, usage
 	out.Reason = "EFFECTIVE_CREDITS_SETTING_NOT_ATTESTED"
 	switch {
-	case !config.EnableSynthetic || config.ExpectedBinarySHA256 != agy153Fingerprint && config.ExpectedBinarySHA256 != agy154Fingerprint:
+	case !config.EnableSynthetic:
 		out.AdmissionReason = "POLICY_DENIED"
-	case config.Model != agySyntheticModel && (!audited || AGYModelFamily(config.Model) == ""):
+	case !AGYWorkerIdentityMatches(config.Model, fp):
 		out.AdmissionReason = "MODEL_UNVERIFIED"
 	default:
 		reserve := 0.0
@@ -279,20 +300,21 @@ func probeAGY(ctx context.Context, config model.ProviderConfig, dir string, audi
 	return out, nil
 }
 
-func decodeAGYUsage(stdout []byte, now time.Time) ([]Quota, bool) {
+func decodeAGYUsage(stdout []byte, now time.Time, modelID string) ([]Quota, bool) {
 	var response struct {
 		Command       json.RawMessage   `json:"command"`
 		Status        string            `json:"status"`
 		DeniedActions []json.RawMessage `json:"denied_actions"`
 	}
-	if json.Unmarshal(stdout, &response) != nil || response.Status != "SUCCESS" || len(response.DeniedActions) != 0 {
+	if strict.Unmarshal(stdout, &response) != nil || response.Status != "SUCCESS" || len(response.DeniedActions) != 0 {
 		return nil, false
 	}
 	var command struct {
 		Name string `json:"name"`
 		Data struct {
 			Groups []struct {
-				Buckets []struct {
+				Description string `json:"description"`
+				Buckets     []struct {
 					ID        string     `json:"id"`
 					Remaining *float64   `json:"remaining_fraction"`
 					Reset     *time.Time `json:"reset_time"`
@@ -300,7 +322,7 @@ func decodeAGYUsage(stdout []byte, now time.Time) ([]Quota, bool) {
 			} `json:"groups"`
 		} `json:"data"`
 	}
-	if json.Unmarshal(response.Command, &command) != nil {
+	if strict.Unmarshal(response.Command, &command) != nil {
 		if json.Unmarshal(response.Command, &command.Name) != nil {
 			return nil, false
 		}
@@ -310,7 +332,16 @@ func decodeAGYUsage(stdout []byte, now time.Time) ([]Quota, bool) {
 	}
 	var quotas []Quota
 	seen := map[string]bool{}
+	requireMembership := knownAGYFamily(modelID) == "" && modelID != ""
+	matchedGroup := false
 	for _, group := range command.Data.Groups {
+		includeGroup := !requireMembership || namedAGYQuotaGroup(group.Description, modelID)
+		if requireMembership && includeGroup {
+			if matchedGroup {
+				return nil, false
+			}
+			matchedGroup = true
+		}
 		for _, bucket := range group.Buckets {
 			_, family, window := agyBucket(bucket.ID)
 			if family == "" {
@@ -320,6 +351,9 @@ func decodeAGYUsage(stdout []byte, now time.Time) ([]Quota, bool) {
 				return nil, false
 			}
 			seen[bucket.ID] = true
+			if !includeGroup {
+				continue
+			}
 			q := Quota{Provider: "agy", Bucket: bucket.ID, Family: family, WindowMinutes: window, Unit: "percent",
 				State: "UNKNOWN", Source: "agy_usage", AccountMatch: "SAME_NATIVE_CLI_CONTEXT", ObservedAt: now, ResetAt: bucket.Reset}
 			if bucket.Remaining != nil && *bucket.Remaining >= 0 && *bucket.Remaining <= 1 {
@@ -333,6 +367,23 @@ func decodeAGYUsage(stdout []byte, now time.Time) ([]Quota, bool) {
 		}
 	}
 	return quotas, true
+}
+
+// A rotating model must be named by the group publishing its own native
+// quota buckets. The CLI names the base model here and the effort in its slug.
+func namedAGYQuotaGroup(description, modelID string) bool {
+	names, ok := strings.CutPrefix(description, "Models within this group: ")
+	if !ok {
+		return false
+	}
+	return slices.ContainsFunc(strings.Split(names, ","), func(name string) bool {
+		base := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), " ", "-")
+		if base == modelID {
+			return true
+		}
+		effort, ok := strings.CutPrefix(modelID, base+"-")
+		return ok && slices.Contains([]string{"low", "medium", "high", "xhigh", "max"}, effort)
+	})
 }
 
 type AGYPolicy struct {

@@ -24,7 +24,7 @@ flowchart LR
 | --- | --- |
 | Local fixtures | Offline, explicitly enabled `read_only` and `patch` tasks, including verified batch handoffs. |
 | Antigravity (AGY Headless) | Restricted synthetic pilot through an audited and signed CLI, using the existing authorized local session. Live M1 verified a narrowly scoped synthetic patch. The `analysis` and `review` profiles receive scoped snapshot context and keep provider filesystem tools disabled. |
-| OpenCode Free | Anonymous, tool-free, synthetic `read_only` tasks using an audited OpenCode App binary and exact zero-price models. The legacy 2.2.6 adapter defaults to `stateless_text`. The Intel 2.4.1 discovery path requires `native_read_ask`. [Discovery configuration](#intel-opencode-free-discovery) |
+| OpenCode Free | Anonymous, tool-free, synthetic `read_only` tasks using a trusted installed OpenCode binary and exact zero-price models. The legacy 2.2.6 adapter defaults to `stateless_text`. Discovery on current native clients requires `native_read_ask`. [Discovery configuration](#intel-opencode-free-discovery) |
 | Codex CLI and Claude CLI | For read-only file analysis, explicitly set `allowed_paths` and a `public` or `synthetic` data class. Ahenk supplies the approved snapshot files. Objective-only requests carry no file contents. Reviewers receive the verified diff for their scoped handoff. The Intel Codex option-parser check and Claude CLI fixtures cover invocation. Live host-to-worker results are tracked separately. [Pilot results](docs/goal-status.md#host-pilot-baseline-on-26-november-2026) |
 | CodexBar | Optional quota observation. Worker headroom requires a fresh observation bound to the worker identity and quota window. |
 | GitHub Copilot CLI | Disabled pending verification of access and cost policies. |
@@ -33,19 +33,57 @@ Provider CLI availability, model access, and subscription quotas depend on your 
 
 ## Requirements and installation
 
-The current source version is `0.3.0-beta.1`. Use `make dist` to build the local Intel macOS archive with the Apache license and dependency notices.
+The current source version is `0.7.0`. The [GitHub release](https://github.com/faoztas/ahenk-mcp/releases/tag/v0.7.0) provides `ahenk-darwin-amd64.tar.gz` for Intel Macs, `ahenk-darwin-arm64.tar.gz` for Apple Silicon Macs, and `SHA256SUMS.txt`. Each archive includes the executable, Apache license, and upstream license notices.
 
-The tested target is Intel macOS (`darwin/amd64`). Install Go 1.27 or newer and Git. The core build uses pure-Go SQLite and runs with CGO disabled. The live adapters also depend on audited provider binaries and macOS tools such as `codesign`. On 26 November 2026 an Intel build targeting `darwin/arm64` produced an arm64 executable. Both live M2 Pro host directions still await acceptance.
+### Install the prebuilt binary
+
+Run this in a native macOS terminal to download the matching archive, verify it, and install Ahenk in `~/.local/bin`. The installation uses macOS system tools and requires no local Go toolchain.
+
+```sh
+(
+  set -eu
+  tag=v0.7.0
+  case "$(uname -m)" in
+    x86_64) arch=amd64 ;;
+    arm64) arch=arm64 ;;
+    *) printf 'Unsupported macOS architecture\n' >&2; exit 1 ;;
+  esac
+  package="ahenk-darwin-$arch"
+  archive="$package.tar.gz"
+  base="https://github.com/faoztas/ahenk-mcp/releases/download/$tag"
+  downloads="$(mktemp -d)"
+  trap 'rm -rf "$downloads"' EXIT
+  cd "$downloads"
+  curl -fsSLO "$base/$archive"
+  curl -fsSLO "$base/SHA256SUMS.txt"
+  awk -v archive="$archive" '$2 == archive' SHA256SUMS.txt > archive.sha256
+  shasum -a 256 -c archive.sha256
+  tar -xzf "$archive"
+  version="$("./$package/ahenk" --version)"
+  test "$version" = "ahenk ${tag#v} darwin/$arch"
+  mkdir -p "$HOME/.local/bin"
+  install -m 0755 "$package/ahenk" "$HOME/.local/bin/ahenk"
+  "$HOME/.local/bin/ahenk" --version
+)
+```
+
+Use `~/.local/bin/ahenk` directly or add `~/.local/bin` to your `PATH`. Git is required for registered repositories and the fixture below. Live routes have their own provider CLI, admission, and evidence requirements. The [goal ledger](docs/goal-status.md) tracks live host directions separately from package checks.
+
+### Build from source
+
+Install Go 1.27 or newer and Git. The core uses pure-Go SQLite and builds with CGO disabled.
 
 ```sh
 git clone https://github.com/faoztas/ahenk-mcp.git
 cd ahenk-mcp
 mkdir -p bin
-CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -o bin/ahenk ./cmd/ahenk
-bin/ahenk version
+CGO_ENABLED=0 go build -mod=readonly -trimpath -o bin/ahenk ./cmd/ahenk
+bin/ahenk --version
 ```
 
-To try the offline fixture, create a disposable repository with one committed file. Copy [the fixture configuration](examples/ahenk.fixture.json) into the private directory created below. Replace its two placeholder paths with the paths printed by the script.
+### Try the offline fixture
+
+Create a disposable repository with one committed file. The example downloads the [fixture configuration](examples/ahenk.fixture.json) into a private directory. Replace its two placeholder paths with the paths printed by the script.
 
 ```sh
 demo_dir="$(mktemp -d)"
@@ -56,7 +94,8 @@ printf 'before\n' > "$demo_dir/repo/fixture.txt"
 git -C "$demo_dir/repo" add fixture.txt
 git -C "$demo_dir/repo" -c user.name=Fixture -c user.email=fixture@example.test \
   -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -m "Initialize fixture"
-cp examples/ahenk.fixture.json "$demo_dir/ahenk.json"
+curl -fsSL https://raw.githubusercontent.com/faoztas/ahenk-mcp/v0.7.0/examples/ahenk.fixture.json \
+  -o "$demo_dir/ahenk.json"
 printf 'Repository: %s\nState: %s\nConfiguration: %s\n' "$demo_dir/repo" "$demo_dir/state" "$demo_dir/ahenk.json"
 ```
 
@@ -107,8 +146,8 @@ Each repository may set `limits` to tighten the scheduler policy. Supported keys
 
 Provider opt-in is separate from repository permission. The live pilots require synthetic data and verified provider identities. A dedicated local server can opt in to [private source analysis](docs/private-source-policy.md) with reviewed file and brief digests and an expiring grant for an exact supported route. A path allowlist and temporary workspace restrict the context Ahenk prepares, while the operating system and provider still determine subprocess access. See the [security policy](SECURITY.md).
 
-- **AGY.** `ahenk probe-agy --config FILE` checks the audited binary, signature, and official `/usage` output. The synthetic pilot uses signed AGY 1.5.3 or 1.5.4 and `gemini-3.8-flash-medium`. Version-specific evidence determines the allowed profile. It requires fresh Gemini subscription windows and checks model, workspace, agent, and permission mode before sending the prompt. Ahenk disables automatic updates and requests `useG1Credits:false`. The CLI does not attest the effective runtime credit setting.
-- **OpenCode.** Use `ahenk probe-opencode-catalog` to inspect the audited binary’s isolated catalog. Use `--public` for the public catalog. Check the exact model, binary fingerprint, anonymous price evidence and transport against current admission before dispatch. The free catalog rotates. The 10 November receipt applied to one 2.2.6 native route. On 26 November 2026, a direct anonymous Intel 2.4.1 native call returned the expected marker and reported zero cost. The Gemini and Codex host pilots still need candidate results. A read-only native attempt starts a worker on loopback and rejects permission requests and results containing tool calls. Verify the terminal result and reported cost on the selected route. [Historical receipt](docs/evidence/g036-opencode-reconciliation.md)
+- **AGY.** `ahenk probe-agy --config FILE` checks the audited binary, signature, and official `/usage` output. Use an exact currently installed model from `agy models`. The signed worker must report fresh native subscription windows for the selected model. Ordinary read-only admission checks the restricted agent profile and checks model, workspace, agent, and permission mode before sending the prompt. Ahenk disables automatic updates and requests `useG1Credits:false`. The CLI does not attest the effective runtime credit setting.
+- **OpenCode.** Use `ahenk probe-opencode-catalog --config FILE` to inspect the configured executable’s isolated catalog. Use `--public` for the public catalog. Check the exact model, binary fingerprint, anonymous price evidence and transport against current admission before dispatch. The free catalog rotates. The 10 November receipt applied to one 2.2.6 native route. On 26 November 2026, a direct anonymous Intel 2.4.1 native call returned the expected marker and reported zero cost. The Gemini and Codex host pilots still need candidate results. A read-only native attempt starts a worker on loopback and rejects permission requests and results containing tool calls. Verify the terminal result and reported cost on the selected route. [Historical receipt](docs/evidence/g036-opencode-reconciliation.md)
 - **AGY routing upgrade.** Use `agy` in repository provider lists and target provider preferences, and `agy/<model>` for qualified model preferences. New routing decisions, audit entries and quota telemetry use the native ID. Historical routing records retain their original spelling. Private grants continue to require an exact provider and model match.
 - **CodexBar.** `ahenk decode-quota --provider codex` (also `antigravity` or `copilot`) normalizes a usage export from stdin without emitting account identifiers. `enable_codexbar` enables live polling of the pinned local binary. For live account binding, `codexbar_account_sha256` accepts `codex` and `agy`. Set each configured key to the SHA-256 of its independently verified, trimmed, lowercase account email. Leave a binding unset if the working session cannot be independently identified. `ahenk probe-codexbar --config FILE --provider codex` (or `agy`) checks the effective source and match without starting the scheduler.
 - **Capacity policy.** The optional `capacity_policy` object defaults to `{"mode":"quality_first","agy_weekly_min_remaining_pct_while_codex_available":15,"codex_low_pct":20,"codex_critical_pct":10}`. `balanced` gives latency more weight. `conserve` favors lower usage within the same verified quality tier. Tasks can select a mode through `strategy`. When CodexBar is enabled, Ahenk refreshes its cached quota snapshot every 60 seconds. A controller observation alone cannot establish a worker’s remaining quota. Each AGY family has a separate reserve, a bounded dispatch buffer, and a native subscription quota check before a prompt. Unknown Codex capacity keeps the reserve in place.
@@ -116,20 +155,21 @@ Provider opt-in is separate from repository permission. The live pilots require 
 
 ### Intel OpenCode Free discovery
 
-For a synthetic read-only pilot with the audited 2.4.1 Intel App binary, add this entry to the top-level `providers` array. Allow `opencode` in the intended repository’s own `providers` list. Keep the offline fixture configuration separate.
+For a synthetic read-only pilot with the installed OpenCode App binary, add this entry to the top-level `providers` array. Allow `opencode` in the intended repository’s own `providers` list. Keep the offline fixture configuration separate.
 
 ```json
 {
   "id": "opencode",
   "path": "/Applications/OpenCode.app/Contents/Resources/opencode-cli",
-  "expected_binary_sha256": "01a3c90a9de90d2d350e6f618e392d63a234bc2edc482062f1581fbf3ab03b53",
   "enable_synthetic": true,
   "opencode_transport": "native_read_ask",
   "model": ""
 }
 ```
 
-An empty model opts into discovery across the public and isolated local catalogs. To restrict discovery to one exact model, set its full `opencode/<model>` ID. For a cold catalog, call `list_capabilities` with `{"repo_id":"demo","provider":"opencode","refresh_catalog":true,"include_quota":true}`, substituting the registered repository ID. This refresh reads metadata only. Select an available route from that response. The public and isolated local catalogs must agree on explicit zero prices for input, output, cache reads and cache writes. A missing price leaves eligibility unverified. Numeric quota remaining stays `UNKNOWN` without a measurement. The 2.4.1 pilot scope is synthetic read-only. Writer, child and private-source acceptance require separate evidence.
+The provider’s optional `expected_binary_sha256` setting (also accepted as `binary_sha256`) enforces an exact operator pin. With an empty or omitted pin, discovery records the trusted executable’s observed SHA-256 and version when available. An update during a session requires rediscovery.
+
+An empty model opts into discovery across the public and isolated local catalogs. To restrict discovery to one exact model, set its full `opencode/<model>` ID. For a cold catalog, call `list_capabilities` with `{"repo_id":"demo","provider":"opencode","refresh_catalog":true,"include_quota":true}`, substituting the registered repository ID. This refresh reads metadata only. Select an available route from that response. The public and isolated local catalogs must agree on explicit zero prices for input, output, cache reads and cache writes. A missing price leaves eligibility unverified. Numeric quota remaining stays `UNKNOWN` without a measurement. The current native pilot scope is synthetic read-only. Writer, child and private-source acceptance require separate evidence.
 
 ## Quota-aware routing
 
@@ -227,6 +267,8 @@ The offline core, a synthetic AGY-to-OpenCode M1 batch, and automatic AGY decomp
 
 `ahenk readiness --config FILE` reads local state without initiating provider calls. It reports `OFFLINE_CORE_READY`, `AGY_LIVE_READY`, `OPENCODE_LIVE_READY`, and `MULTI_PROVIDER_LIVE_READY` separately. Individual live readiness uses a controlled synthetic `read_only` task with a `readiness` acceptance item of the form `Return exactly ahenk-ready-<unique-marker>`. The marker suffix must be 8–64 ASCII letters, digits, underscores, or hyphens. Multi-provider readiness additionally requires a verified diff handoff in a `distinct_provider` batch.
 
+For diagnostics, start with `ahenk --version` and `ahenk readiness --config FILE`. From the MCP host, `list_capabilities` reports `binary_sha256`, `scheduler_status`, and eligible routes for the specified repository. For a submitted job, `get_routing_audit` reports the initial route and actual attempts. Use the provider probes in [Configuration and security](#configuration-and-security) to check a configured worker.
+
 ## Development and testing
 
 Use the [local Swift and XCTest runner](docs/local-swift.md) to verify approved Swift code on macOS or in a disposable iOS Simulator under an enforced network policy.
@@ -238,7 +280,7 @@ CGO_ENABLED=0 go vet -mod=readonly ./...
 go mod verify
 ```
 
-The race detector requires a working C toolchain, such as Xcode Command Line Tools on macOS. For a local Intel macOS archive with license and attribution files, run `make dist`. For release qualification, follow the [Intel CI package step](.github/workflows/ci.yml) on the candidate revision. It builds twice, compares archive hashes and extracted trees, then runs `TestIntelPackageMCPContract` against the extracted binary with both archive hashes and the source SHA. Verify that the `extracted_archive` subtest ran. [Contribution guidance](CONTRIBUTING.md)
+The race detector requires a working C toolchain, such as Xcode Command Line Tools on macOS. Run `make dist` for the Intel archive and `make dist DIST_ARCH=arm64` for the Apple Silicon archive. The [Intel CI package step](.github/workflows/ci.yml) builds twice, compares archive hashes and extracted trees, then runs `TestIntelPackageMCPContract` against the extracted binary. The [release workflow](.github/workflows/release.yml) tests both architectures on native macOS runners and requires the extracted binaries to report the tag version. [Contribution and tagging guidance](CONTRIBUTING.md)
 
 ## License and attribution
 

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -1306,7 +1307,7 @@ func TestProbeAGYChecksEveryConfiguredEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = run([]string{"probe-agy", "--config", cfgPath})
-	if err == nil || !strings.Contains(err.Error(), "supported pinned distribution") || !strings.Contains(err.Error(), "requires an exact model") {
+	if err == nil || !strings.Contains(err.Error(), "executable is unavailable or untrusted") || !strings.Contains(err.Error(), "requires an exact model") {
 		t.Fatalf("expected validation errors from both AGY entries, got %v", err)
 	}
 }
@@ -1350,5 +1351,29 @@ func TestPrivateBriefDigestValidation(t *testing.T) {
 				t.Fatalf("expected invalid brief %q to be rejected", tc.name)
 			}
 		})
+	}
+}
+
+func TestOpenCodeCatalogProbeHonorsSelectedWorker(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "worker")
+	if err = os.WriteFile(path, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := model.Config{StateDir: dir, Providers: []model.ProviderConfig{{ID: "opencode", Path: path, ExpectedBinarySHA256: model.Hash([]byte("different worker"))}}}
+	data, _ := json.Marshal(cfg)
+	file := filepath.Join(dir, "ahenk.json")
+	if err = os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"--config", file}, {"--longcat", "--config", file}} {
+		err := probeOpenCodeCatalog(args)
+		var fault *model.Fault
+		if !errors.As(err, &fault) || fault.Code != "BINARY_CHANGED" {
+			t.Fatalf("configured catalog worker: %v", err)
+		}
 	}
 }

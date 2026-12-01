@@ -4,7 +4,6 @@
 package providers
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -16,27 +15,12 @@ import (
 	"github.com/faoztas/ahenk-mcp/internal/model"
 )
 
-// The bundled catalog in OpenCode 2.2.6 predates this anonymous model.
-// Pin the reviewed public entry, including its native route and pricing.
 const (
-	openCodeLongCatModel         = "opencode/longcat-2.5-free"
-	openCodeLongCatCatalogSHA256 = "bb796b3398e2f13ed32115460f17d9f28f5124f7a552a4faf7e919e38e1b64e5"
-	openCodeLongCatModelID       = "longcat-2.5-free"
-	openCodePublicCatalog        = "https://models.opencode.ai/experimental/v2.0/api.json?type=chat,decision,image"
-	openCodePublicCatalogLimit   = 16_000_000
+	openCodeLongCatModel       = "opencode/longcat-2.5-free"
+	openCodeLongCatModelID     = "longcat-2.5-free"
+	openCodePublicCatalog      = "https://models.opencode.ai/experimental/v2.0/api.json?type=chat,decision,image"
+	openCodePublicCatalogLimit = 16_000_000
 )
-
-// This is the official client's public catalog GET. Pin the exact projection
-// before letting OpenCode load it, as the client normalizes absent prices to
-// zero. The reviewed original contains explicit zero input, output and cache
-// read prices. Console does not price cache writes for this model.
-func loadOpenCodeLongCatCatalog(ctx context.Context) ([]byte, error) {
-	body, err := fetchOpenCodePublicCatalog(ctx)
-	if err != nil {
-		return nil, longCatCatalogError()
-	}
-	return projectOpenCodeLongCatCatalog(body)
-}
 
 func fetchOpenCodePublicCatalog(ctx context.Context) ([]byte, error) {
 	unavailable := model.Error("OPENCODE_CATALOG_UNAVAILABLE", "OpenCode public catalog is unavailable")
@@ -66,31 +50,11 @@ func longCatCatalogError() error {
 }
 
 func projectOpenCodeLongCatCatalog(body []byte) ([]byte, error) {
-	var catalog struct {
-		OpenCode struct {
-			ID     string                     `json:"id"`
-			Name   string                     `json:"name"`
-			Env    []string                   `json:"env"`
-			Models map[string]json.RawMessage `json:"models"`
-		} `json:"opencode"`
-	}
-	if json.Unmarshal(body, &catalog) != nil {
+	s, err := currentOpenCodeCatalog(body)
+	if err != nil || s.entries[openCodeLongCatModelID] == nil {
 		return nil, longCatCatalogError()
 	}
-	p := catalog.OpenCode
-	var entry any
-	decoder := json.NewDecoder(bytes.NewReader(p.Models[openCodeLongCatModelID]))
-	decoder.UseNumber()
-	if decoder.Decode(&entry) != nil {
-		return nil, longCatCatalogError()
-	}
-	projected, err := json.Marshal(map[string]any{"opencode": map[string]any{
-		"id": p.ID, "name": p.Name, "env": p.Env, "models": map[string]any{openCodeLongCatModelID: entry},
-	}})
-	if err != nil || model.Hash(projected) != openCodeLongCatCatalogSHA256 {
-		return nil, longCatCatalogError()
-	}
-	return projected, nil
+	return json.Marshal(map[string]any{"opencode": map[string]any{"id": "opencode", "name": "OpenCode", "env": []string{"OPENCODE_API_KEY"}, "models": map[string]any{openCodeLongCatModelID: s.entries[openCodeLongCatModelID]}}})
 }
 
 // ProbeOpenCodePublicCatalog reports public inventory without admitting any model

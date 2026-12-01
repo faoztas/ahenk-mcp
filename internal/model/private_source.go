@@ -87,9 +87,9 @@ func (p *PrivateSourcePolicy) validate(c Config, r Repo) error {
 			}
 			if !slices.ContainsFunc(c.Providers, func(candidate ProviderConfig) bool {
 				return candidate.ID == "agy" && candidate.Model == route.Model &&
-					candidate.ExpectedBinarySHA256 == route.Fingerprint && candidate.EnableSynthetic
+					(candidate.ExpectedBinarySHA256 == "" || candidate.ExpectedBinarySHA256 == route.Fingerprint) && candidate.EnableSynthetic
 			}) {
-				return fmt.Errorf("private AGY route is not pinned in the provider configuration")
+				return fmt.Errorf("private AGY route differs from the provider configuration")
 			}
 			continue
 		}
@@ -105,10 +105,10 @@ func (p *PrivateSourcePolicy) validate(c Config, r Repo) error {
 		}
 		if !slices.ContainsFunc(c.Providers, func(candidate ProviderConfig) bool {
 			return candidate.ID == route.Provider && candidate.Model == route.Model &&
-				candidate.ExpectedBinarySHA256 == route.Fingerprint && candidate.OpenCodeTransport == route.Transport &&
+				(candidate.ExpectedBinarySHA256 == "" || candidate.ExpectedBinarySHA256 == route.Fingerprint) && candidate.OpenCodeTransport == route.Transport &&
 				candidate.EnableSynthetic
 		}) {
-			return fmt.Errorf("private source route is not pinned in the provider configuration")
+			return fmt.Errorf("private source route differs from the provider configuration")
 		}
 	}
 	return nil

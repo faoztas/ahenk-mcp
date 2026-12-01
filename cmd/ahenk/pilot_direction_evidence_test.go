@@ -74,6 +74,8 @@ var pilotRoutes = map[string]pilotRoute{
 	"i01": {"amd64", "gemini", "codex"}, "i02": {"amd64", "gemini", "opencode"},
 	"i03": {"amd64", "opencode", "agy"}, "i04": {"amd64", "opencode", "codex"},
 	"i05": {"amd64", "codex", "agy"}, "i06": {"amd64", "codex", "opencode"},
+	"i07": {arch: "amd64", host: "codex"}, "i08": {"amd64", "opencode", "codex"},
+	"m03": {arch: "arm64"}, "m04": {arch: "arm64"},
 	"m01": {"arm64", "codex", "claude"}, "m02": {"arm64", "claude", "codex"},
 }
 
@@ -183,7 +185,8 @@ func verifyPilotDirection(row pilotDirection, expected pilotBuild, expectedKind 
 		return errors.New("record belongs to a different pilot direction")
 	}
 	route, ok := pilotRoutes[expected.id]
-	if !ok || route.arch != row.Arch || route.host != row.Host {
+	// Automatic routing and two-host rows have separate multi-job evidence.
+	if !ok || route.worker == "" || route.arch != row.Arch || route.host != row.Host {
 		return errors.New("unknown pilot direction or wrong host/architecture")
 	}
 	if (row.Execution != nil || row.Discovery != nil) && (row.Machine == nil || !row.Machine.matches(route.arch)) {
@@ -366,4 +369,12 @@ func TestRecordedPilotDirection(t *testing.T) {
 		}
 	}
 	t.Logf("%s %s %s (marker scope only)", row.ID, row.Kind, row.Outcome)
+}
+
+func TestPilotPreflightCoversMatrix(t *testing.T) {
+	for id, arch := range map[string]string{"i01": "amd64", "i02": "amd64", "i03": "amd64", "i04": "amd64", "i05": "amd64", "i06": "amd64", "i07": "amd64", "i08": "amd64", "m01": "arm64", "m02": "arm64", "m03": "arm64", "m04": "arm64"} {
+		if pilotRoutes[id].arch != arch {
+			t.Errorf("%s needs %s", id, arch)
+		}
+	}
 }

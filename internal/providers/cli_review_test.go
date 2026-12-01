@@ -200,3 +200,37 @@ func TestCodexRechecksBinaryAfterGuard(t *testing.T) {
 		t.Fatal("launched unverified price worker")
 	}
 }
+
+func TestFutureCLIVersionsAndExplicitPins(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		for _, version := range []string{"8.1.7", "9.0.0"} {
+			path := writeVersionFixture(t, version, "exit 1\n")
+			fp, err := Fingerprint(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, pin := range []string{"", fp, model.Hash([]byte("other"))} {
+				cfg := model.ProviderConfig{ID: provider, Path: path, Model: "fixture", ExpectedBinarySHA256: pin}
+				r := New(model.Config{Providers: []model.ProviderConfig{cfg}})
+				found := false
+				for _, c := range r.Candidates {
+					if c.Provider != provider {
+						continue
+					}
+					if c.Model == "fixture" {
+						found = true
+						if (c.Status == "available") != (pin == "" || pin == fp) || c.Fingerprint != fp {
+							t.Errorf("future %s worker %+v", provider, c)
+						}
+					}
+					if pin != "" && pin != fp && c.Status == "available" {
+						t.Errorf("mismatched %s worker also offered %s", provider, c.Model)
+					}
+				}
+				if !found {
+					t.Fatal("missing observed worker")
+				}
+			}
+		}
+	}
+}

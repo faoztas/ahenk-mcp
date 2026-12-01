@@ -21,13 +21,13 @@ const (
 	openCodeChildPrefix = "You are a subagent spawned by another session.\n"
 )
 
-func runOpenCodeChild(ctx context.Context, dir, id, objective string, background bool) (out execution.FixtureInput, err error) {
+func runOpenCodeChild(ctx context.Context, dir string, binary openCodeBinary, id, objective string, background bool) (out execution.FixtureInput, err error) {
 	if err = checkOpenCodeNativeMachinePolicy(); err != nil {
 		return out, err
 	}
 	disabled := map[string]any{}
-	err = withOpenCode(ctx, dir, nil, false, func(o openCodeRuntime) error {
-		models, err := o.catalog(ctx)
+	err = withOpenCode(ctx, dir, binary, nil, false, func(o openCodeRuntime) error {
+		models, err := o.legacyCatalog(ctx)
 		if err != nil {
 			return err
 		}
@@ -69,8 +69,8 @@ func runOpenCodeChild(ctx context.Context, dir, id, objective string, background
 	if err != nil {
 		return out, err
 	}
-	err = withOpenCodeWorkspace(ctx, dir, "", string(config), nil, func(o openCodeRuntime) error {
-		models, err := o.catalog(ctx)
+	err = withOpenCodeWorkspace(ctx, dir, "", string(config), nil, binary, func(o openCodeRuntime) error {
+		models, err := o.legacyCatalog(ctx)
 		if err != nil {
 			return err
 		}

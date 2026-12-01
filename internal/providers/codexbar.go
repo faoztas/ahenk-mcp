@@ -176,9 +176,11 @@ func readCodexBar(ctx context.Context, provider string, agy model.ProviderConfig
 		source, providerArg = "oauth", provider
 	case "agy":
 		source, providerArg = "cli", "antigravity"
-		if _, err := verifyAGY(ctx, agy); err != nil {
+		fp, err := verifyAGY(ctx, agy)
+		if err != nil {
 			return verificationFailure(err, "AGY_BINARY_UNVERIFIED")
 		}
+		agy.ExpectedBinarySHA256 = fp
 		agyPath = agy.Path
 	default:
 		return unknown("USAGE_UNSUPPORTED")

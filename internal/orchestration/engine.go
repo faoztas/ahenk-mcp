@@ -1721,7 +1721,7 @@ func (e *Engine) run(ctx context.Context, j model.Job) {
 	attemptCost := workerCostEvidence(openCodeAttemptCost(c), dispatchTask)
 	j.Attempts = append(slices.Clone(j.Attempts), model.Attempt{
 		ObservedAGYProfile: providers.ObservedAGYProfile(c, dispatchTask), EffectiveScope: &scope, ResolvedEffort: providers.AdapterEffort(c, dispatchTask), AGYWeeklyBuffer: selected.WeeklyBuffer,
-		Number: n, ProbeID: probeID, Provider: c.Provider, Model: c.Model, Fingerprint: c.Fingerprint,
+		Number: n, ProbeID: probeID, BinaryVersion: c.BinaryVersion, Provider: c.Provider, Model: c.Model, Fingerprint: c.Fingerprint,
 		OpenCodeCatalogSHA256: c.OpenCodeCatalogSHA256, OpenCodeAccount: c.OpenCodeAccount, OpenCodeTransport: c.OpenCodeTransport, OpenCodeEndpoint: c.OpenCodeEndpoint, OpenCodeRecheck: j.Task.OpenCodeRecheck, StartedAt: at,
 		DeadlineAt: at.Add(budget), HeartbeatAt: at, Handoffs: handoffManifests(handoffs), Cost: attemptCost})
 	if checkpoint != nil {

@@ -47,7 +47,7 @@ func newOpenCodeWriteScope(work string, read, write []string) (openCodeWriteScop
 	return scope, nil
 }
 
-func runOpenCodeTrusted(ctx context.Context, dir, work string, c model.Capability, t model.Task, writePaths []string) (out execution.FixtureInput, err error) {
+func runOpenCodeTrusted(ctx context.Context, dir, work string, binary openCodeBinary, c model.Capability, t model.Task, writePaths []string) (out execution.FixtureInput, err error) {
 	if c.Provider != "opencode" || c.Status != "available" || c.Model != openCodeNativeModel ||
 		c.Fingerprint != openCodeFingerprint || !OpenCodeIdentityMatches(c.Model, c.Fingerprint) ||
 		model.OpenCodeTransportID(c.OpenCodeTransport) != model.OpenCodeNativeReadAsk ||
@@ -95,8 +95,8 @@ func runOpenCodeTrusted(ctx context.Context, dir, work string, c model.Capabilit
 	if err != nil {
 		return out, err
 	}
-	err = withOpenCodeWorkspace(ctx, dir, work, config, catalog, func(runtime openCodeRuntime) error {
-		models, err := runtime.catalog(ctx)
+	err = withOpenCodeWorkspace(ctx, dir, work, config, catalog, binary, func(runtime openCodeRuntime) error {
+		models, err := runtime.legacyCatalog(ctx)
 		if err != nil {
 			return err
 		}

@@ -27,10 +27,10 @@ func (r *Registry) addAuditedModels(inventory *model.ModelInventory, now time.Ti
 		if row.LatencyMS >= 30000 {
 			speed = "slow"
 		}
-		c := model.Capability{Provider: row.Provider, Model: row.Model, Fingerprint: row.Binary, Status: "available",
+		c := model.Capability{Provider: row.Provider, Model: row.Model, Fingerprint: row.Binary, BinaryVersion: row.BinaryVersion, Status: "available",
 			Reason: "AUDIT_VERIFIED_READ_ONLY", AuditValidUntil: &expiry, AuditLatencyMS: row.LatencyMS, Speed: speed}
 
-		if !r.agy.EnableSynthetic || r.agy.ExpectedBinarySHA256 != row.Binary || row.Binary != agy153Fingerprint ||
+		if !r.agy.EnableSynthetic || r.agy.ExpectedBinarySHA256 != row.Binary || !model.ValidSHA256(row.Binary) ||
 			AGYModelFamily(row.Model) == "" || !model.ValidID(row.Model) || row.Cost != "SUBSCRIPTION_PRECHECK" ||
 			row.Interface != "headless_json" {
 			continue

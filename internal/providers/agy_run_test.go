@@ -7,8 +7,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -166,5 +169,53 @@ func TestAGYSubscriptionGateRejectsStaleOrExhaustedWindows(t *testing.T) {
 	rows[0].Remaining = &exhausted
 	if fault := checkAGYSubscriptionQuota(rows, now); fault == nil || fault.Code != "QUOTA_EXHAUSTED" {
 		t.Fatalf("expected exhausted quota, got %v", fault)
+	}
+}
+
+func TestInstalledAGYConfiguredReadOnlyModel(t *testing.T) {
+	stubCodexBarEnv(t, fakeCodesign(t, "EQHXZ8M8AV", true), nil)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	const id = "claude-sonnet-5-5-medium"
+	reset := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	body := strings.ReplaceAll(`
+case " $* " in
+ *" /usage "*)
+ echo '{"command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"3p-5h","remaining_fraction":0.9,"reset_time":"RESET"},{"id":"3p-weekly","remaining_fraction":0.8,"reset_time":"RESET"}]}]}},"status":"SUCCESS"}'; exit;;
+esac
+printf '{"event":"init","conversation_id":"fixture","init":{"cwd":"%s","model":"claude-sonnet-5-5-medium","agent":"ahenk-restricted","permission_mode":"request-review","tools":["finish"]}}\n' "$PWD"
+IFS= read -r prompt || exit 1
+echo '{"event":"result","result":{"conversation_id":"fixture","status":"SUCCESS","structured_output":{"summary":"fixture marker"},"usage":{"total_tokens":5}}}'
+`, "RESET", reset)
+	cfg := model.ProviderConfig{ID: "agy", Path: writeVersionFixture(t, "1.6.1", body), Model: id, EnableSynthetic: true}
+	reg := New(model.Config{Providers: []model.ProviderConfig{cfg}})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if reg.Candidates[0].Status != "available" {
+		t.Fatal("unavailable worker")
+	}
+	req := agyRequest{Config: reg.agy, Task: model.Task{Mode: "read_only", DataClass: "synthetic", Objective: "fixture marker"}}
+	out, err := runAGYAttempt(ctx, req)
+	if err != nil || out.Summary != "fixture marker" || !out.AGY.TerminalVerified || !out.AGY.SubscriptionQuotaVerified || !out.AGY.PromptSent {
+		t.Fatalf("attempt: %+v, %v", out, err)
+	}
+	if err = os.WriteFile(cfg.Path, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, err = runAGYAttempt(ctx, req)
+	if !cliTestFault(err, "BINARY_CHANGED") {
+		t.Errorf("changed worker: %v", err)
+	}
+}
+
+func TestAGYUnavailableExactModel(t *testing.T) {
+	stubCodexBarEnv(t, fakeCodesign(t, "EQHXZ8M8AV", true), nil)
+	path := writeVersionFixture(t, "1.5.4", "echo '{\"status\":\"ERROR\",\"error\":\"Invalid model: gemini-3.8-flash-medium\"}'; exit 1\n")
+	probe, err := ProbeAGY(t.Context(), model.ProviderConfig{ID: "agy", Model: agySyntheticModel, Path: path, EnableSynthetic: true}, t.TempDir())
+	if err != nil || probe.Admission != "BLOCKED" || probe.Reason != "MODEL_UNAVAILABLE" || probe.Cost.RuntimeVerified != "UNKNOWN" {
+		t.Fatalf("model preflight: %+v %v", probe, err)
 	}
 }

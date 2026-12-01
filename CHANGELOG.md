@@ -1,8 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
+- Added GitHub release packaging for Intel and Apple Silicon macOS with a shared SHA-256 manifest and dependency notices.
 - Added repository routing presets, one-job overrides and a local operator panel. The MCP routing audit exposes the initial choice and actual attempts.
+- Returned JSON text alongside structured MCP tool results for clients that read text content.
+- Standardized new AGY routing and quota records on the `agy` provider ID and preserved historical records.
+- Added worker lifecycle and IPC diagnostics. Current OpenCode Free discovery uses trusted installed binaries and current zero-price catalog evidence for the synthetic read-only pilot.
 - Added two-client IPC and restart coverage for the extracted Intel package. Candidate qualification is tracked in the [goal ledger](docs/goal-status.md).
 
 ## 0.3.0-beta.1

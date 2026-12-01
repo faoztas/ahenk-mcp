@@ -314,3 +314,36 @@ func TestOpenCodeAccountFallbackChecksAttestation(t *testing.T) {
 		t.Fatal("valid anonymous fallback denied")
 	}
 }
+
+func TestOptionalProviderPinForExactPrivateGrant(t *testing.T) {
+	fp := Hash([]byte("exact installed worker"))
+	route := PrivateRoute{Provider: "opencode", Model: "opencode/a", Fingerprint: fp, Transport: OpenCodeNativeReadAsk, DataHandlingReviewed: true}
+	grant := PrivateSourcePolicy{ExpiresAt: time.Now().Add(time.Hour), Routes: []PrivateRoute{route}, Files: map[string]string{"a.go": fp}, Briefs: []string{fp}}
+	repo := Repo{Providers: []string{"opencode"}, AllowedPaths: []string{"a.go"}}
+	for _, pin := range []string{"", fp, Hash([]byte("other"))} {
+		cfg := Config{Providers: []ProviderConfig{{ID: "opencode", Model: route.Model, ExpectedBinarySHA256: pin, OpenCodeTransport: route.Transport, EnableSynthetic: true}}}
+		if err := grant.validate(cfg, repo); (err == nil) != (pin == "" || pin == fp) {
+			t.Errorf("pin %q: %v", pin, err)
+		}
+	}
+}
+
+func TestProviderBinaryPinConfig(t *testing.T) {
+	fp := Hash([]byte("worker"))
+	for _, tc := range []struct {
+		fields string
+		valid  bool
+	}{
+		{`"binary_sha256":"` + fp + `"`, true}, {`"expected_binary_sha256":"` + fp + `"`, true},
+		{`"expected_binary_sha256":"bad"`, false}, {`"binary_sha256":"` + fp + `","expected_binary_sha256":"` + Hash([]byte("other")) + `"`, false},
+	} {
+		file := filepath.Join(t.TempDir(), "ahenk.json")
+		if err := os.WriteFile(file, []byte(`{"state_dir":"/tmp/state","providers":[{"id":"agy",`+tc.fields+`}]}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadConfig(file)
+		if (err == nil) != tc.valid || err == nil && cfg.Providers[0].ExpectedBinarySHA256 != fp {
+			t.Errorf("fields %s: %v", tc.fields, err)
+		}
+	}
+}

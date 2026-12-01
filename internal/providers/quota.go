@@ -105,6 +105,18 @@ func (q Quota) IsAGYLongWindow(family string) bool {
 }
 
 func AGYModelFamily(id string) string {
+	if family := knownAGYFamily(id); family != "" {
+		return family
+	}
+	// The worker must independently place a new Gemini model in the named
+	// native quota group before these candidate windows can authorize a prompt.
+	if model.ValidID(id) && strings.HasPrefix(id, "gemini-") && len(id) > len("gemini-") && id[len("gemini-")] >= '0' && id[len("gemini-")] <= '9' {
+		return "gemini"
+	}
+	return ""
+}
+
+func knownAGYFamily(id string) string {
 	switch {
 	case strings.HasPrefix(id, "gemini-4-argon-") || id == "gemini-4-argon":
 		return "gemini_argon"
