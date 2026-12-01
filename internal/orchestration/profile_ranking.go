@@ -64,10 +64,6 @@ func (e *Engine) rankProfile(j *model.Job, options []candidate, now time.Time) [
 		d := &o.decision
 		class := e.profileCost(c, j.Task, now)
 		d.CostClass = class
-		modelID := qualifiedModel(c)
-		if normalizeProvider(c.Provider) == "agy" {
-			modelID = "antigravity/" + c.Model
-		}
 		if j.RoutingProfile == model.RoutingProfilePrice && class == "unknown" {
 			d.PolicyEligible = false
 			d.Reason = "PRICE_EVIDENCE_REQUIRED"
@@ -122,7 +118,7 @@ func (e *Engine) rankProfile(j *model.Job, options []candidate, now time.Time) [
 			if complexity == 0 && !j.Task.HasComplexity {
 				complexity = .9
 			}
-			level, _ := ResolveEffort(category, complexity, r.headroom, modelID)
+			level, _ := ResolveEffort(category, complexity, r.headroom, qualifiedModel(c))
 			effort = string(level)
 		}
 		effortTask := j.Task

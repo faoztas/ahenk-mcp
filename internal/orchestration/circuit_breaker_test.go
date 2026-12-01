@@ -324,9 +324,17 @@ func TestRememberRateLimit_UsesRemainingDurationFromAttemptFinishedAt(t *testing
 		},
 	}
 
-	// Insert a historical job whose 1-minute cooldown expired 9 minutes ago.
+	freshAt := now.Add(-5 * time.Second)
+	expectedUntil := freshAt.Add(time.Minute)
+	// Replay both an expired native attempt and a still-active historical AGY attempt.
 	if _, err := db.Insert([]model.Job{
 		{
+			ID: "old-agy-limit", RepoID: "demo", Status: model.Failed, CreatedAt: freshAt,
+			Attempts: []model.Attempt{{
+				Number: 1, Provider: "antigravity", Code: "RATE_LIMIT",
+				FinishedAt: &freshAt, RetryAfterMS: 60_000,
+			}},
+		}, {
 			ID:           "expired-rate-limit",
 			RepoID:       "demo",
 			PolicyDigest: model.Digest(cfg.Repositories["demo"]),
@@ -357,25 +365,12 @@ func TestRememberRateLimit_UsesRemainingDurationFromAttemptFinishedAt(t *testing
 	if st := e.CircuitBreaker().State("codex"); st != CircuitClosed {
 		t.Fatalf("expired historical rate limit re-tripped codex at startup: got state %s", st)
 	}
-	if tripped := e.CircuitBreaker().ActiveTripped(); len(tripped) != 0 {
-		t.Fatalf("expected no active tripped breakers for expired historical limit, got %v", tripped)
+	if tripped := e.CircuitBreaker().ActiveTripped(); len(tripped) != 1 {
+		t.Fatalf("expected only the fresh AGY breaker, got %v", tripped)
 	}
 	if !e.CircuitBreaker().Allow("codex") {
 		t.Fatalf("expected codex to be allowed after expired historical limit")
 	}
-
-	// Replay a fresh attempt (FinishedAt 5s ago, 60s delay): cooldown must expire at FinishedAt + 60s.
-	freshAt := time.Now().UTC().Add(-5 * time.Second)
-	expectedUntil := freshAt.Add(60 * time.Second)
-	e.mu.Lock()
-	e.rememberRateLimit(&model.Attempt{
-		Number:       1,
-		Provider:     "antigravity",
-		Code:         "RATE_LIMIT",
-		FinishedAt:   &freshAt,
-		RetryAfterMS: 60_000,
-	})
-	e.mu.Unlock()
 
 	if st := e.CircuitBreaker().State("agy"); st != CircuitOpen {
 		t.Fatalf("expected normalized agy to be OPEN for fresh rate limit, got %s", st)
@@ -410,22 +405,23 @@ func TestRememberRateLimit_UsesRemainingDurationFromAttemptFinishedAt(t *testing
 func TestRoute_MultiModelProviderAndEarlyReturnReleasesProbe(t *testing.T) {
 	now := time.Now().UTC()
 
-	// Multiple aliases share one half-open probe.
-	t.Run("mixed_alias_candidates_share_probe_and_release_properly", func(t *testing.T) {
+	// Multiple AGY models share one half-open probe.
+	t.Run("native_model_candidates_share_probe_and_release_properly", func(t *testing.T) {
 		cb := NewCircuitBreaker()
 		cb.Trip("agy", -time.Hour)
 
 		e := &Engine{
 			cfg: model.Config{
 				Repositories: map[string]model.Repo{
-					"demo": {Providers: []string{"antigravity", "agy"}},
+					"demo": {Providers: []string{"agy"}},
 				},
 			},
 			reg: providers.Registry{
 				Candidates: []model.Capability{
 					{
-						Provider: "antigravity",
+						Provider: "agy",
 						Model:    "gemini-3.8-flash-medium",
+						Profiles: []model.ExecutionProfile{{Name: "analysis", Status: "verified"}},
 						Mode:     "fixture",
 						Status:   "available",
 						Speed:    "fast",
@@ -450,7 +446,7 @@ func TestRoute_MultiModelProviderAndEarlyReturnReleasesProbe(t *testing.T) {
 		}
 
 		j := model.Job{
-			ID:         "job-alias",
+			ID:         "job-probe",
 			RepoID:     "demo",
 			DeadlineAt: now.Add(10 * time.Minute),
 			Task: model.Task{
@@ -464,17 +460,16 @@ func TestRoute_MultiModelProviderAndEarlyReturnReleasesProbe(t *testing.T) {
 		c, _, probeID := e.routeWithMode(&j, now, false)
 		e.mu.Unlock()
 		if c.Provider != "agy" || c.Model != "claude-sonnet" {
-			t.Fatalf("expected alias candidate agy/claude-sonnet to be selected without false CIRCUIT_BREAKER_OPEN, got %+v, route=%+v", c, j.Route)
+			t.Fatalf("expected native candidate agy/claude-sonnet to be selected without false CIRCUIT_BREAKER_OPEN, got %+v, route=%+v", c, j.Route)
 		}
 		if !cb.IsProbing("agy") {
 			t.Fatalf("expected agy probe lock to remain held for selected candidate")
 		}
 
-		// Now reject the second alias ("agy") via ALREADY_ATTEMPTED while first alias ("antigravity") remains eligible.
-		// The probe lock for "agy" MUST stay held because "antigravity" is still in options.
+		// The attempted Sonnet model is excluded while the Gemini model holds the probe.
 		cb.Release("agy", probeID)
 		j2 := model.Job{
-			ID:         "job-alias-keep",
+			ID:         "job-probe-keep",
 			RepoID:     "demo",
 			DeadlineAt: now.Add(10 * time.Minute),
 			Attempts:   []model.Attempt{{Number: 1, Provider: "agy", Model: "claude-sonnet"}},
@@ -486,11 +481,11 @@ func TestRoute_MultiModelProviderAndEarlyReturnReleasesProbe(t *testing.T) {
 		e.mu.Lock()
 		c2, _ := e.route(&j2, now)
 		e.mu.Unlock()
-		if c2.Provider != "antigravity" {
-			t.Fatalf("expected antigravity to be selected, got %+v", c2)
+		if c2.Provider != "agy" || c2.Model != "gemini-3.8-flash-medium" {
+			t.Fatalf("expected AGY Gemini, got %+v, route %+v", c2, j2.Route)
 		}
 		if !cb.IsProbing("agy") {
-			t.Fatalf("expected agy probe lock to NOT be prematurely released while antigravity is selected")
+			t.Fatalf("expected agy probe lock to NOT be prematurely released while agy is selected")
 		}
 	})
 
@@ -693,7 +688,7 @@ func TestCircuitBreakerTripUntilAndNormalization(t *testing.T) {
 	cb := NewCircuitBreaker()
 
 	// Past or current deadlines must be a no-op
-	cb.TripUntil("antigravity", time.Now().Add(-time.Second))
+	cb.TripUntil("agy", time.Now().Add(-time.Second))
 	if st := cb.State("agy"); st != CircuitClosed {
 		t.Fatalf("expected past TripUntil to be a no-op, got %s", st)
 	}
@@ -720,5 +715,27 @@ func TestCircuitBreakerTripUntilAndNormalization(t *testing.T) {
 	}
 	if got := cb.ActiveTripped()["codex"]; !got.Equal(future) {
 		t.Fatalf("expected ActiveTripped[codex]=%v, got %v", future, got)
+	}
+}
+
+func TestNativeAGYProviderScope(t *testing.T) {
+	cb := NewCircuitBreaker()
+	cb.Trip("agy", time.Hour)
+	repo := model.Repo{Providers: []string{"agy"}}
+	for _, id := range []string{"daniiislo", "antigravity", "opencode"} {
+		if NormalizeProvider(id) == "agy" || providers.Family(id) == "agy" || repoAllowsProvider(repo, id) || cb.State(id) != CircuitClosed {
+			t.Errorf("provider %q entered native AGY scope", id)
+		}
+	}
+	if cb.State("agy-headless") != CircuitOpen {
+		t.Fatal("missing AGY family cooldown")
+	}
+	cb.Success("agy")
+	if cb.State("agy") != CircuitClosed {
+		t.Fatal("failed to recover AGY")
+	}
+	repo.PrivateSource = &model.PrivateSourcePolicy{}
+	if !repoAllowsProvider(repo, "agy") || repoAllowsProvider(repo, "agy-headless") {
+		t.Fatal("private allowlist must match exactly")
 	}
 }

@@ -46,7 +46,7 @@ func TestEndToEndMultiProviderRoutingScenarios(t *testing.T) {
 		providers.BarCodexBurst: 0.0,
 		providers.BarAgyGemini:  0.8,
 	})
-	if decisionA.SelectedModel != "antigravity/gemini-4-argon" || decisionA.ResolvedEffort != "medium" {
+	if decisionA.SelectedModel != "agy/gemini-4-argon" || decisionA.ResolvedEffort != "medium" {
 		t.Errorf("Scenario A failed: %+v", decisionA)
 	}
 
@@ -109,7 +109,7 @@ func TestEvaluateAutoRoute_UnifiedPolicyAndQuota(t *testing.T) {
 			"all-repo": {
 				Root:         repoDir,
 				AllowedPaths: []string{"."},
-				Providers:    []string{"codex", "antigravity", "opencode"},
+				Providers:    []string{"codex", "agy", "opencode"},
 			},
 			"agy-only": {
 				Root:         repoDir,
@@ -195,7 +195,7 @@ func TestEvaluateAutoRoute_UnifiedPolicyAndQuota(t *testing.T) {
 
 	// 4. Repo allowlist ("agy-only") skips codex and picks AGY Argon; patch mode requires restricted/patch capability.
 	d, capAgy := e.EvaluateAutoRoute("agy-only", "coding", nil, model.Task{Mode: "patch", DataClass: "synthetic"}, now)
-	if capAgy == nil || d.SelectedModel != "antigravity/gemini-4-argon" {
+	if capAgy == nil || d.SelectedModel != "agy/gemini-4-argon" {
 		t.Fatalf("agy-only repo allowlist failed: decision=%+v cap=%+v", d, capAgy)
 	}
 
@@ -225,13 +225,13 @@ func TestEvaluateAutoRoute_UnifiedPolicyAndQuota(t *testing.T) {
 		{AccountMatch: "MATCHED", Unit: "percent", Bucket: providers.BarAgyOpus, Family: "claude_gpt", Remaining: &h80, State: "KNOWN", ObservedAt: now, ResetAt: &future},
 	})
 	d, _ = e.EvaluateAutoRoute("all-repo", "coding", nil, model.Task{Mode: "read_only", DataClass: "synthetic"}, now)
-	if d.SelectedModel != "antigravity/gemini-4-argon" || d.Stage != orchestration.Stage3CodexExhausted || d.ResolvedEffort != "medium" {
+	if d.SelectedModel != "agy/gemini-4-argon" || d.Stage != orchestration.Stage3CodexExhausted || d.ResolvedEffort != "medium" {
 		t.Fatalf("expected Stage3CodexExhausted throttle to medium on Argon, got %+v", d)
 	}
 
 	// 7. TargetTier "cheap" skips Argon (hard) and picks Flash or OpenCode.
 	d, capCheap := e.EvaluateAutoRoute("agy-only", "coding", nil, model.Task{Mode: "read_only", DataClass: "synthetic", TargetTier: "cheap"}, now)
-	if capCheap == nil || d.SelectedModel != "antigravity/gemini-3.8-flash" {
+	if capCheap == nil || d.SelectedModel != "agy/gemini-3.8-flash" {
 		t.Fatalf("TargetTier cheap should select gemini-3.8-flash, got %+v", d)
 	}
 
@@ -242,7 +242,7 @@ func TestEvaluateAutoRoute_UnifiedPolicyAndQuota(t *testing.T) {
 		{AccountMatch: "MATCHED", Unit: "percent", Bucket: providers.BarAgyOpus, Family: "claude_gpt", Remaining: &h15, State: "KNOWN", ObservedAt: now, ResetAt: &future},
 	})
 	d, _ = e.EvaluateAutoRoute("agy-only", "architecture", nil, model.Task{Mode: "read_only", DataClass: "synthetic"}, now)
-	if d.SelectedModel != "antigravity/gemini-4-argon" {
+	if d.SelectedModel != "agy/gemini-4-argon" {
 		t.Fatalf("depleted Opus reserve should fail over to gemini-4-argon, got %+v", d)
 	}
 
@@ -252,7 +252,7 @@ func TestEvaluateAutoRoute_UnifiedPolicyAndQuota(t *testing.T) {
 	})
 	d, capBudget := e.EvaluateAutoRoute("all-repo", "debugging", nil, model.Task{Mode: "read_only", DataClass: "synthetic", DeadlineSeconds: 120}, now)
 	// debugging matrix[0] is codex/gpt-6.1-terra (slow=240s > 100s budget), matrix[1] is agy/gemini-4-argon (fast=60s <= 100s budget).
-	if capBudget == nil || d.SelectedModel != "antigravity/gemini-4-argon" {
+	if capBudget == nil || d.SelectedModel != "agy/gemini-4-argon" {
 		t.Fatalf("DEADLINE_BUDGET should skip slow terra and select fast argon, got %+v", d)
 	}
 

@@ -226,7 +226,12 @@ func selectedIdentifier(value string, known ModelIdentity) string {
 	if qualified && routeHostPattern.MatchString(name) {
 		// Validate the model on its own so a provider prefix cannot disguise a
 		// host:port as a tag in a nested model namespace.
-		if len(value) > 256 || routeIdentifier(provider, false) == "" || known.modelIdentifier(provider, name) == "" {
+		identityProvider := provider
+		if provider == "antigravity" {
+			// Historical selections used the vendor prefix for native AGY models.
+			identityProvider = "agy"
+		}
+		if len(value) > 256 || routeIdentifier(provider, false) == "" || known.modelIdentifier(identityProvider, name) == "" {
 			return ""
 		}
 		return value

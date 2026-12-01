@@ -190,10 +190,6 @@ func (s *Store) init() error {
 	}
 	const circuitTable = `CREATE TABLE IF NOT EXISTS pruned_opencode_circuit (
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), sequence INTEGER NOT NULL, decision TEXT NOT NULL)`
-	if version == 2 {
-		_, err = s.db.Exec(circuitTable)
-		return err
-	}
 	if version > 2 {
 		return fmt.Errorf("unsupported state schema %d", version)
 	}
@@ -242,6 +238,11 @@ func (s *Store) init() error {
 		CREATE INDEX IF NOT EXISTS idx_routing_audit_created ON job_routing_audit(created_at);
 		PRAGMA user_version=2;`)
 		if err != nil {
+			return err
+		}
+	}
+	if version == 2 {
+		if err := migrateAGYQuotaKey(tx); err != nil {
 			return err
 		}
 	}

@@ -39,14 +39,17 @@ func TestServer_DelegateTask_ErrorPreservesRouteDecision(t *testing.T) {
 func TestToolError_PreservesOnlySafeMetadata(t *testing.T) {
 	meta := response{
 		"job_id":         "job-abc",
-		"route_decision": map[string]any{"selected_model": "codex/gpt-6.1-sol"},
+		"route_decision": map[string]any{"selected_model": "codex/gpt-6.1-sol", "account": "private-fixture@example.invalid", "reason": map[string]any{"token": "private-fixture"}},
 		"summary":        "private summary",
 		"diff":           "private diff",
 		"repo_id":        "private-repo",
 		"status":         model.Completed,
 		"code":           "MUST_NOT_OVERWRITE",
 	}
-	res := toolError(model.Error("INVALID_INPUT", "bad input"), meta)
+	fault := model.Error("INVALID_INPUT", "bad input")
+	fault.ProviderReason = "private-fixture@example.invalid"
+	fault.Retryable = true
+	res := toolError(fault, meta)
 	wire, ok := res.StructuredContent.(response)
 	if !ok {
 		t.Fatalf("expected response StructuredContent, got %#v", res.StructuredContent)
@@ -54,7 +57,7 @@ func TestToolError_PreservesOnlySafeMetadata(t *testing.T) {
 	if wire["job_id"] != "job-abc" {
 		t.Fatalf("expected job_id preserved, got %+v", wire)
 	}
-	if _, ok := wire["route_decision"].(map[string]any); !ok {
+	if route, ok := wire["route_decision"].(map[string]any); !ok || len(route) != 1 || route["selected_model"] != "codex/gpt-6.1-sol" {
 		t.Fatalf("expected route_decision preserved, got %+v", wire)
 	}
 	if wire["code"] != "INVALID_INPUT" {
@@ -67,6 +70,11 @@ func TestToolError_PreservesOnlySafeMetadata(t *testing.T) {
 		if _, has := wire[leaked]; has {
 			t.Fatalf("error metadata leaked %q: %+v", leaked, wire)
 		}
+	}
+
+	out := textObject(t, res)
+	if !res.IsError || out["retryable"] != true || len(out) != 6 {
+		t.Fatal("incorrect public fault fields")
 	}
 
 	empty := toolError(model.Error("INVALID_INPUT", "bad input"), response{"job_id": "", "route_decision": nil})

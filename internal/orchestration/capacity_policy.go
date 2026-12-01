@@ -214,7 +214,7 @@ func (e *Engine) rememberQuota(provider string, rows []providers.Quota, now time
 	if e.db != nil {
 		bar, tier, id := providers.BarCodexBurst, "codex_pro", "codex"
 		if provider == "agy" {
-			bar, tier, id = providers.BarAgyGemini, "google_ai_pro", "antigravity"
+			bar, tier, id = providers.BarAgyGemini, "google_ai_pro", "agy"
 		}
 		if provider == "codex" || provider == "agy" {
 			q := e.barQuotaLocked(bar, now)

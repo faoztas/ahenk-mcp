@@ -47,16 +47,16 @@ func fpRoutingJob(now time.Time, targetTier string) model.Job {
 	}}
 }
 
-func TestExecutionRouteUsesSameRepositoryProviderAliasAsAutoRoute(t *testing.T) {
+func TestExecutionRouteUsesSameAGYCapabilityAsAutoRoute(t *testing.T) {
 	now := time.Now()
 	e := fpRoutingFixture(now)
-	e.cfg.Repositories["demo"] = model.Repo{Providers: []string{"antigravity"}}
+	e.cfg.Repositories["demo"] = model.Repo{Providers: []string{"agy"}}
 	j := fpRoutingJob(now, "cheap")
 	j.Task.PreferredProvider, j.Task.PreferredModel = "", ""
 
 	decision, selected := e.EvaluateAutoRoute(j.RepoID, "coding", nil, j.Task, now)
 	if selected == nil || selected.Provider != "agy" {
-		t.Fatalf("alias did not admit the AGY capability during auto-routing: %+v", decision)
+		t.Fatalf("repository allowlist did not admit the AGY capability during auto-routing: %+v", decision)
 	}
 	j.Task.PreferredProvider, j.Task.PreferredModel = selected.Provider, selected.Model
 	if got, _ := e.route(&j, now); got.Provider != selected.Provider || got.Model != selected.Model {
@@ -227,17 +227,17 @@ func TestPreferredModelPrefixNormalization(t *testing.T) {
 	// Test case 1: naked model name
 	j1 := model.Job{RepoID: "demo", DeadlineAt: now.Add(time.Hour), Task: model.Task{
 		Mode: "read_only", DataClass: "synthetic",
-		PreferredProvider: "antigravity", PreferredModel: "gemini-4-argon",
+		PreferredProvider: "agy", PreferredModel: "gemini-4-argon",
 	}}
 	c1, _ := e.route(&j1, now)
 	if c1.Model != "gemini-4-argon" {
 		t.Fatalf("expected gemini-4-argon with naked model name, got %+v", c1)
 	}
 
-	// Test case 2: prefixed model name ("antigravity/gemini-4-argon")
+	// Test case 2: prefixed model name ("agy/gemini-4-argon")
 	j2 := model.Job{RepoID: "demo", DeadlineAt: now.Add(time.Hour), Task: model.Task{
 		Mode: "read_only", DataClass: "synthetic",
-		PreferredProvider: "antigravity", PreferredModel: "antigravity/gemini-4-argon",
+		PreferredProvider: "agy", PreferredModel: "agy/gemini-4-argon",
 	}}
 	c2, _ := e.route(&j2, now)
 	if c2.Model != "gemini-4-argon" {
@@ -264,16 +264,16 @@ func TestPreferredModelPrefixNormalization(t *testing.T) {
 		t.Fatalf("expected baseline to route to higher-scoring gemini-4-argon, got %+v", cBaseline)
 	}
 
-	// Test case 5 (Decisive): PreferredModel: "antigravity/gemini-3.8-flash-medium".
+	// Test case 5 (Decisive): PreferredModel: "agy/gemini-3.8-flash-medium".
 	// Despite argon having higher quality score, prefix normalization MUST match "gemini-3.8-flash-medium",
 	// awarding preference bonus and selecting flash-medium over argon.
 	j4 := model.Job{RepoID: "demo", DeadlineAt: now.Add(time.Hour), Task: model.Task{
 		Mode: "read_only", DataClass: "synthetic",
-		PreferredProvider: "antigravity", PreferredModel: "antigravity/gemini-3.8-flash-medium",
+		PreferredProvider: "agy", PreferredModel: "agy/gemini-3.8-flash-medium",
 	}}
 	c4, _ := e.route(&j4, now)
 	if c4.Model != "gemini-3.8-flash-medium" {
-		t.Fatalf("expected flash-medium to override argon via prefixed preference 'antigravity/gemini-3.8-flash-medium', got %+v", c4)
+		t.Fatalf("expected flash-medium to override argon via prefixed preference 'agy/gemini-3.8-flash-medium', got %+v", c4)
 	}
 
 	// Test case 6 (Decisive with canonical provider prefix "agy/"):

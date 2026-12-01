@@ -85,7 +85,7 @@ func TestAdmissionLateProbeCompletion(t *testing.T) {
 		at := capacityClock
 		cb.cooldown["agy"] = at
 		first, okA := cb.acquireAt("agy", at)
-		second, okB := cb.acquireAt("antigravity", at.Add(defaultProbeTimeout))
+		second, okB := cb.acquireAt("agy", at.Add(defaultProbeTimeout))
 		if !okA || !okB || first == second {
 			t.Fatal("probe acquisitions failed")
 		}
@@ -99,7 +99,7 @@ func TestAdmissionLateProbeCompletion(t *testing.T) {
 		case "ordinary_success":
 			cb.probeSucceeded("agy", 0)
 		case "recovery":
-			cb.Success("antigravity")
+			cb.Success("agy")
 		}
 		if got := cb.stateAt("agy", at.Add(defaultProbeTimeout)); got != CircuitOpen {
 			t.Errorf("late completion cleared replacement: %v", got)

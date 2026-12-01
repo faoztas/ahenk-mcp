@@ -45,7 +45,7 @@ func AGYWorkerIdentityMatches(modelID, fingerprint string) bool {
 
 func Family(provider string) string {
 	switch provider {
-	case "agy", "agy-headless", "agy-acp", "daniiislo":
+	case "agy", "agy-headless", "agy-acp":
 		return "agy"
 	case "codex", "codex-cli":
 		return "codex"

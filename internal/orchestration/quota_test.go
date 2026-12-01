@@ -911,3 +911,15 @@ func TestControllerRejectsUnrecognizedAccountWindow(t *testing.T) {
 		t.Fatal("model-specific zero displaced known account weekly balance")
 	}
 }
+
+func TestQuotaBarsUseNativeAGY(t *testing.T) {
+	bars := (*Engine)(nil).QuotaBars(time.Now())
+	for _, b := range bars {
+		switch b.Bucket {
+		case providers.BarAgyGemini, providers.BarAgyOpus5h, providers.BarAgyOpus, providers.BarAgyArgon:
+			if b.Provider != "agy" {
+				t.Errorf("%s reported provider %s", b.Bucket, b.Provider)
+			}
+		}
+	}
+}

@@ -641,7 +641,7 @@ func (w WaitJobsInput) Normalize() (WaitJobsInput, error) {
 	dedup := make([]string, 0, len(w.JobIDs))
 	for _, id := range w.JobIDs {
 		if !ValidID(id) {
-			return w, Error("INVALID_INPUT", fmt.Sprintf("invalid job ID: %s", id))
+			return w, Error("INVALID_INPUT", "invalid job ID")
 		}
 		if !seen[id] {
 			seen[id] = true

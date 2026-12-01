@@ -409,10 +409,10 @@ func (e *Engine) QuotaBars(now time.Time) []QuotaBar {
 	bars := []QuotaBar{
 		{Bucket: providers.BarCodexBurst, Provider: "codex"},
 		{Bucket: providers.BarCodexWeekly, Provider: "codex"},
-		{Bucket: providers.BarAgyGemini, Provider: "antigravity"},
-		{Bucket: providers.BarAgyOpus5h, Provider: "antigravity"},
-		{Bucket: providers.BarAgyOpus, Provider: "antigravity"},
-		{Bucket: providers.BarAgyArgon, Provider: "antigravity"},
+		{Bucket: providers.BarAgyGemini, Provider: "agy"},
+		{Bucket: providers.BarAgyOpus5h, Provider: "agy"},
+		{Bucket: providers.BarAgyOpus, Provider: "agy"},
+		{Bucket: providers.BarAgyArgon, Provider: "agy"},
 		{Bucket: providers.BarOpenCodeFree, Provider: "opencode"},
 	}
 	if e != nil {

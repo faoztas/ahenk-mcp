@@ -145,6 +145,11 @@ func TestPrivateDispatchGrantRequiresCurrentExactIdentity(t *testing.T) {
 		{"provider mismatch", func(_ *PrivateSourcePolicy, _ *Task, c *Capability) { c.Provider = "opencode" }, "PRIVATE_SOURCE_ROUTE_DENIED"},
 		{"provider alias mismatch", func(_ *PrivateSourcePolicy, _ *Task, c *Capability) { c.Provider = "antigravity" }, "PRIVATE_SOURCE_ROUTE_DENIED"},
 		{"requested alias mismatch", func(_ *PrivateSourcePolicy, task *Task, _ *Capability) { task.PreferredProvider = "antigravity" }, "PRIVATE_SOURCE_ROUTE_DENIED"},
+		{"brief mismatch with matching route", func(_ *PrivateSourcePolicy, task *Task, c *Capability) {
+			task.PreferredProvider = c.Provider
+			task.PreferredModel = c.Model
+			task.Objective = "different brief"
+		}, "BRIEF_NOT_APPROVED"},
 		{"model mismatch", func(_ *PrivateSourcePolicy, _ *Task, c *Capability) { c.Model = "different-model" }, "PRIVATE_SOURCE_ROUTE_DENIED"},
 		{"account mismatch", func(_ *PrivateSourcePolicy, _ *Task, c *Capability) { c.AttestedAccount = "other@example.test" }, "ACCOUNT_MISMATCH"},
 		{"account attestation missing", func(_ *PrivateSourcePolicy, _ *Task, c *Capability) { c.AttestedAccount = "" }, "ACCOUNT_ATTESTATION_REQUIRED"},

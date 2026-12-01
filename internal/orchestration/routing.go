@@ -70,7 +70,6 @@ func EvaluateRouting(db *store.Store, category string, complexity float64, barHe
 		cb.Trip("codex", 1*time.Hour)
 	}
 	if agyHealth <= 0.0 {
-		cb.Trip("antigravity", 1*time.Hour)
 		cb.Trip("agy", 1*time.Hour)
 	}
 	if freeHealth <= 0.0 {
@@ -134,13 +133,13 @@ func EvaluateRouting(db *store.Store, category string, complexity float64, barHe
 			UpdatedAt:            now,
 		})
 		_ = db.SaveQuotaState(store.ProviderQuotaState{
-			ProviderID:           "antigravity",
+			ProviderID:           "agy",
 			TierName:             "google_ai_pro",
 			WindowDurationHours:  5.0,
 			RequestsUsedInWindow: int((1.0 - agyHealth) * 100),
 			MaxWindowRequests:    100,
 			HealthPct:            agyHealth,
-			CircuitState:         string(cb.State("antigravity")),
+			CircuitState:         string(cb.State("agy")),
 			UpdatedAt:            now,
 		})
 		_ = db.SaveQuotaState(store.ProviderQuotaState{

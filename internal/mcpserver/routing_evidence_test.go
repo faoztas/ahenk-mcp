@@ -374,7 +374,12 @@ func TestMCPRoutingEvidenceHistoricalRowsAndStatus(t *testing.T) {
 func TestHistoricalStatusMCPBoundary(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "fixture", Version: "1"}, nil)
 	add(server, nil, "fixture_status", "fixture", true, func(_ context.Context, in listInput) (response, error) {
-		return response{"job_id": "fixture", "status": in.Status}, nil
+		return response{
+			"job_id": "fixture", "status": in.Status,
+			"scheduler_status": "ready", "binary_sha256": "digest", "summary": "public summary",
+			"providers": []string{"fixture"}, "quotas": map[string]any{"remaining": 42},
+			"capacity_warnings": []map[string]string{{"severity": "warning", "message": "capacity low"}},
+		}, nil
 	})
 	ct, st := mcp.NewInMemoryTransports()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -394,8 +399,18 @@ func TestHistoricalStatusMCPBoundary(t *testing.T) {
 		if strings.HasPrefix(st, "historical") {
 			want = "UNKNOWN"
 		}
-		if res.StructuredContent.(map[string]any)["status"] != want || res.Content[0].(*mcp.TextContent).Text != "Ahenk fixture_status "+want {
-			t.Errorf("incorrect structured or summary status for %q", st)
+		out := textObject(t, res)
+		if res.IsError || out["status"] != want || out["job_id"] != "fixture" {
+			t.Errorf("incorrect status for %q", st)
+		}
+		for key, expected := range map[string]any{
+			"schema_version": float64(1), "scheduler_status": "ready", "binary_sha256": "digest", "summary": "public summary",
+			"providers": []any{"fixture"}, "quotas": map[string]any{"remaining": float64(42)},
+			"capacity_warnings": []any{map[string]any{"severity": "warning", "message": "capacity low"}},
+		} {
+			if !reflect.DeepEqual(out[key], expected) {
+				t.Errorf("first block field %s = %v, want %v", key, out[key], expected)
+			}
 		}
 	}
 }
@@ -445,12 +460,14 @@ func TestMCPResponsesNeverExposeAccountIdentity(t *testing.T) {
 			if err != nil || r.IsError {
 				t.Fatalf("call: %v %+v", err, r)
 			}
+			textObject(t, r)
+			first := r.Content[0].(*mcp.TextContent).Text
 			b, err := json.Marshal(r)
 			if err != nil || !strings.Contains(string(b), tc.public) {
 				t.Fatalf("missing public field %q: %v", tc.public, err)
 			}
 			for _, marker := range []string{raw, digest, c.OpenCodeAccount, cost.Account, cost.VerifiedRoute.Account, `"attested_account"`, `"attested_account_sha256"`, `"opencode_account"`, `"account"`} {
-				if strings.Contains(string(b), marker) {
+				if strings.Contains(string(b), marker) || strings.Contains(first, marker) {
 					t.Error("identity exposed", marker)
 				}
 			}
@@ -459,5 +476,21 @@ func TestMCPResponsesNeverExposeAccountIdentity(t *testing.T) {
 	stored, err := db.All()
 	if err != nil || stored[0].Attempts[0].Cost.VerifiedRoute.Account != cost.VerifiedRoute.Account {
 		t.Fatal("private receipt changed", err)
+	}
+}
+
+func TestRecordedAGYModelIdentity(t *testing.T) {
+	const name = "gemini.preview"
+	known := auditModelIdentity(model.Job{}, []model.Capability{{Provider: "agy", Model: name, Status: "available"}})
+	for _, prefix := range []string{"agy", "antigravity"} {
+		selected := prefix + "/" + name
+		row := store.ProjectLegacyRoutingAudit(store.JobRoutingAudit{AssignedModel: selected}, known)
+		if row.AssignedModel != selected {
+			t.Errorf("lost recorded model %s", selected)
+		}
+	}
+	row := store.ProjectLegacyRoutingAudit(store.JobRoutingAudit{AssignedModel: "antigravity/unknown.invalid"}, known)
+	if row.AssignedModel != "" {
+		t.Fatal("unverified identifier disclosed")
 	}
 }

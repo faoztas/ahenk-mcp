@@ -38,6 +38,9 @@ func TestDecodeCodexBar084AntigravityWindows(t *testing.T) {
 		"gemini-argon-wtu-weekly": {"gemini_argon", 10080, 47.9},
 	}
 	for _, row := range rows {
+		if row.Provider != "agy" {
+			t.Fatalf("wire provider decoded to %q, want agy", row.Provider)
+		}
 		if row.Bucket == BarAgyOpus || row.Bucket == BarAgyOpus5h {
 			if row.WindowMinutes == 300 {
 				if row.Family != "claude_gpt" || row.Remaining == nil || *row.Remaining != 100 {

@@ -631,30 +631,21 @@ func add[I any](s *mcp.Server, e *orchestration.Engine, name, description string
 		if err != nil {
 			return toolError(err, out), nil
 		}
+		if out == nil {
+			out = response{}
+		}
 		out["schema_version"] = 1
-		summary := "Ahenk " + name
 		if st, ok := out["status"].(string); ok {
 			if _, job := out["job_id"]; job {
 				switch st {
 				case model.Created, model.Queued, model.Running, model.Verifying, model.RetryWait, model.Cancelling, model.Paused, model.Interrupted,
 					model.Completed, model.Failed, model.Cancelled, model.TimedOut, model.Blocked, model.NotRun:
 				default:
-					st = "UNKNOWN"
-					out["status"] = st
-				}
-			}
-			summary += " " + st
-		}
-		if warnings, ok := out["capacity_warnings"].([]model.CapacityWarning); ok {
-			for _, severity := range []string{"critical", "warning", "low", "info"} {
-				i := slices.IndexFunc(warnings, func(w model.CapacityWarning) bool { return w.Severity == severity })
-				if i >= 0 {
-					summary += "\n" + warnings[i].Message
-					break
+					out["status"] = "UNKNOWN"
 				}
 			}
 		}
-		return &mcp.CallToolResult{StructuredContent: out, Content: []mcp.Content{&mcp.TextContent{Text: summary}}}, nil
+		return toolResult(out, false), nil
 	})
 }
 
@@ -720,32 +711,33 @@ func schemaWire[T any]() map[string]any {
 	return wire
 }
 
-// errorMetadataKeys are the non-sensitive handler fields retained alongside a
-// structured tool error so callers can correlate failures with a dispatched job
-// or route decision. Results, diffs, and repository metadata stay out.
-var errorMetadataKeys = []string{"job_id", "route_decision"}
-
-// preserveErrorMetadata copies allowlisted correlation fields into an error
-// response without overwriting structured error fields.
+// Error responses retain only the public scalar fields of the initial route.
 func preserveErrorMetadata(wire, metadata response) {
-	for _, key := range errorMetadataKeys {
-		value, ok := metadata[key]
-		if !ok || value == nil {
-			continue
-		}
-		if s, ok := value.(string); ok && s == "" {
-			continue
-		}
-		if _, exists := wire[key]; exists {
-			continue
-		}
-		wire[key] = value
+	if id, ok := metadata["job_id"].(string); ok && id != "" {
+		wire["job_id"] = id
 	}
+	route, _ := metadata["route_decision"].(map[string]any)
+	if route == nil {
+		return
+	}
+	public := map[string]any{}
+	for _, key := range []string{"selected_model", "resolved_effort", "reason", "task_category", "capacity_state", "cost_class"} {
+		if s, ok := route[key].(string); ok {
+			public[key] = s
+		}
+	}
+	if p, ok := route["quota_pressure"]; ok {
+		switch p.(type) {
+		case nil, float64:
+			public["quota_pressure"] = p
+		}
+	}
+	wire["route_decision"] = public
 }
 
 func toolError(err error, metadata ...response) *mcp.CallToolResult {
 	var f *model.Fault
-	if !errors.As(err, &f) {
+	if !errors.As(err, &f) || f == nil {
 		f = model.Error("INTERNAL", "Ahenk could not complete the operation")
 	}
 	wire := response{"schema_version": 1, "code": f.Code, "message": f.Message, "retryable": f.Retryable}
@@ -758,6 +750,16 @@ func toolError(err error, metadata ...response) *mcp.CallToolResult {
 	if len(metadata) > 0 && metadata[0] != nil {
 		preserveErrorMetadata(wire, metadata[0])
 	}
-	return &mcp.CallToolResult{IsError: true, StructuredContent: wire,
-		Content: []mcp.Content{&mcp.TextContent{Text: f.Message}}}
+	return toolResult(wire, true)
+}
+
+func toolResult(wire response, isError bool) *mcp.CallToolResult {
+	data, err := json.MarshalIndent(wire, "", "  ")
+	if err != nil {
+		const safeJSON = `{"schema_version":1,"code":"INTERNAL","message":"Ahenk could not complete the operation","retryable":false}`
+		return &mcp.CallToolResult{IsError: true, StructuredContent: json.RawMessage(safeJSON),
+			Content: []mcp.Content{&mcp.TextContent{Text: safeJSON}}}
+	}
+	return &mcp.CallToolResult{IsError: isError, StructuredContent: wire,
+		Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}
 }

@@ -103,6 +103,11 @@ func newEngine(c model.Config, db *store.Store, reg providers.Registry, writer p
 			if attempt.Provider == "opencode" && attempt.FinishedAt != nil {
 				freeAttempts = append(freeAttempts, attempt)
 			} else {
+				// Older attempts used the vendor ID. Restore their native cooldown
+				// without changing the persisted attempt or live provider matching.
+				if attempt.Provider == "antigravity" {
+					attempt.Provider = "agy"
+				}
 				e.rememberRateLimit(&attempt)
 			}
 		}
@@ -677,7 +682,11 @@ func matchLegacySubmission(s model.Submission, digest string, job model.Job, a *
 	}
 	provider, name, ok := strings.Cut(a.AssignedModel, "/")
 	task := job.Task
-	if !ok || name == "" || provider == "" || normalizeProvider(provider) != task.PreferredProvider ||
+	auditProvider := normalizeProvider(provider)
+	if provider == "antigravity" {
+		auditProvider = "agy"
+	}
+	if !ok || name == "" || provider == "" || auditProvider != task.PreferredProvider ||
 		legacyModelName(provider, name) != legacyModelName(provider, task.PreferredModel) || a.AssignedEffort == "" || a.AssignedEffort != task.TargetEffort || a.RouteReason == "" {
 		return exact, nil
 	}

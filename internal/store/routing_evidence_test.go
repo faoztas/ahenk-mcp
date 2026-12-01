@@ -36,7 +36,7 @@ func TestRoutingAuditFirstDecisionAndAttemptsStayDistinct(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows, err := db.GetRoutingAudit(job.ID)
-	if err != nil || len(rows) != 1 || rows[0].DispatchStatus != "SUCCESS" || rows[0].AssignedModel != "antigravity/gemini" {
+	if err != nil || len(rows) != 1 || rows[0].DispatchStatus != "SUCCESS" || rows[0].AssignedModel != "agy/gemini" {
 		t.Fatalf("terminal save must settle the one original routing row: %+v, %v", rows, err)
 	}
 	db.Close()

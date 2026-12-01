@@ -31,7 +31,6 @@ The statuses below record milestone acceptance on the builds and routes cited. T
 | G-025 Multi-project policies | DONE | Two independent synthetic repositories executed with separate scopes, artifacts and project limits. [Evidence](evidence/public-beta-acceptance.md) |
 | G-026 Packaging and developer experience | DONE | Two Intel archives matched byte for byte. The extracted package passed clean-install MCP, fixture and diagnostic checks. [Evidence](milestones/m2b-agent-orchestration.md#alpha4-regression-and-installation) |
 | G-027 AGY ACP | DEFERRED | Evaluate as an experimental route using the same quota pool. |
-| G-028 Daniiislo fallback | DEFERRED | Preserve the existing integration and verify safe fallback conditions. |
 | G-029 Third local provider | DEFERRED | User approval and live local inference evidence are required. |
 | G-030 Copilot Student eligibility | DEFERRED | Keep disabled until Claude-only eligibility and cost policy are verified. |
 | G-031 Multi-client IPC | PARTIAL | On 26 November, two identical local Intel packages passed the extracted two-client, restart and cleanup test. Release qualification awaits full test, race, vet and module checks plus the extracted package test on the integrated revision in [Intel CI](../.github/workflows/ci.yml). |

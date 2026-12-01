@@ -17,7 +17,7 @@ const (
 // NormalizeProvider canonicalizes provider names across aliases and prefixes.
 func NormalizeProvider(provider string) string {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "antigravity", "agy", "agy-headless", "agy-acp", "daniiislo":
+	case "agy", "agy-headless", "agy-acp":
 		return "agy"
 	case "codex", "codex-cli":
 		return "codex"
