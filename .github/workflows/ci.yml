@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   intel-macos:
+    name: macOS x64
     runs-on: macos-15-intel
     timeout-minutes: 25
     env:
@@ -57,12 +58,12 @@ jobs:
             go test -mod=readonly ./cmd/ahenk -run '^TestIntelPackageMCPContract$' -count=1 -v
 
   platform-tests:
-    name: Go checks (${{ matrix.platform }})
+    name: ${{ matrix.platform }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macOS Apple Silicon (arm64)
+          - platform: macOS arm64
             runner: macos-15
             os: darwin
             arch: arm64

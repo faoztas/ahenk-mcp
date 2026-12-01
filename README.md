@@ -320,10 +320,10 @@ CI runs module verification, the offline Go suite, `go vet`, race detection, and
 
 | CI job | Runner |
 | --- | --- |
-| `intel-macos` | `macos-15-intel` |
-| `Go checks (macOS Apple Silicon (arm64))` | `macos-15` |
-| `Go checks (Ubuntu x64)` | `ubuntu-24.04` |
-| `Go checks (Ubuntu arm64)` | `ubuntu-24.04-arm` |
+| `macOS x64` | `macos-15-intel` |
+| `macOS arm64` | `macos-15` |
+| `Ubuntu x64` | `ubuntu-24.04` |
+| `Ubuntu arm64` | `ubuntu-24.04-arm` |
 
 The Intel job also builds twice, compares archive hashes and extracted trees, and runs `TestIntelPackageMCPContract` against an extracted binary. The release workflow builds and tests on the same native platforms and checks each packaged executable against the exact tag version. These jobs cover the offline core and packaging. The local Swift and XCTest runner verifies approved code on macOS or in a disposable iOS Simulator under an enforced network policy. Live provider and host pilots have their own qualification records. [Release workflow](.github/workflows/release.yml) · [Swift and XCTest runner](docs/local-swift.md) · [Goal ledger](docs/goal-status.md)
 
