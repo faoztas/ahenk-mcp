@@ -105,7 +105,7 @@ printf '%s\n' '{"session_id":"test","result":"{\"steps\":[{\"key\":\"one\",\"kin
 	e.cfg.Repositories["test-repo"] = repo
 	e.reg = reg
 	e.mu.Unlock()
-	sub := identitySubmission(t)
+	sub := model.Submission{RequestID: "planner", RepoID: "test-repo", Task: model.Task{Objective: "Inspect brief", DataClass: "synthetic", Acceptance: []model.Check{{ID: "inspect", Description: "Inspect brief"}}}}
 	sub.Decompose, sub.Mode, sub.ExecutionProfile, sub.RoutingProfile = true, "read_only", "analysis", "quality"
 	sub.AllowedPaths = []string{"brief.txt"}
 	job, err := e.Submit(sub)

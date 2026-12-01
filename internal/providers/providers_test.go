@@ -466,10 +466,18 @@ func TestProfileCustomModelDoesNotReceiveEffortFlag(t *testing.T) {
 	}
 	path := filepath.Join(dir, "mock")
 	log := path + ".args"
-	body := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + log + "'\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"t\"}' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n"
+	body := `#!/bin/sh
+case "$1" in
+  --fixture-ready) exit 0 ;;
+  -c) [ "$3 $4 $5" = "mcp get ahenk" ] && exit 1; exit 2 ;;
+  exec) ;;
+  *) exit 2 ;;
+esac
+` + "printf '%s\\n' \"$@\" > '" + log + "'\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"t\"}' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n"
 	if err := os.WriteFile(path, []byte(body), 0700); err != nil {
 		t.Fatal(err)
 	}
+	readyCLIFixture(t, path)
 	reg := New(model.Config{Providers: []model.ProviderConfig{{ID: "codex", Model: "custom", Path: path}, {ID: "claude", Path: path}}})
 	c := model.Capability{Provider: "codex", Model: "custom", Mode: "cli", Status: "available"}
 	_, err = reg.Run(context.Background(), dir, c, model.Task{Mode: "read_only", RoutingProfile: "quality", TargetEffort: "max", Objective: "test"}, nil, nil)
@@ -477,7 +485,7 @@ func TestProfileCustomModelDoesNotReceiveEffortFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 	args, err := os.ReadFile(log)
-	if err != nil || strings.Contains(string(args), "model_reasoning_effort") {
+	if err != nil || !strings.HasPrefix(string(args), "exec\n") || strings.Contains(string(args), "model_reasoning_effort") {
 		t.Fatalf("custom model arguments %q error %v", args, err)
 	}
 }

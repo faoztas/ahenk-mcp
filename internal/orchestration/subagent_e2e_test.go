@@ -402,6 +402,7 @@ exit 0
 		RepoID: "e2e-repo",
 		Task: model.Task{
 			Objective:         "Refactor Add function to optimize performance",
+			DataClass:         "synthetic",
 			Category:          "coding",
 			Mode:              "patch",
 			AllowedPaths:      []string{"calc.go", "calc_test.go", "go.mod"},

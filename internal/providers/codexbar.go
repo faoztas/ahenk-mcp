@@ -81,6 +81,35 @@ func codexBarTeamID(ctx context.Context, path string) (string, error) {
 	return "", errors.New("no team identifier")
 }
 
+// A completed nonzero exit or identity observation is conclusive even when
+// the enclosing deadline expires immediately afterwards.
+func signatureCommandError(ctx context.Context, err error, fault *model.Fault) error {
+	var exit *exec.ExitError
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		ctx.Err() != nil && errors.As(err, &exit) && exit.ExitCode() == -1 {
+		return errors.Join(fault, ctx.Err())
+	}
+	return fault
+}
+
+func codexBarUnverified(message string) *model.Fault {
+	return model.Error("CODEXBAR_BINARY_UNVERIFIED", "CODEXBAR_BINARY_UNVERIFIED: "+message)
+}
+
+func codexBarSignature(ctx context.Context, path string) error {
+	if err := exec.CommandContext(ctx, codesignBin, "--verify", "--strict", path).Run(); err != nil {
+		return signatureCommandError(ctx, err, codexBarUnverified("CodexBar CLI failed strict codesign verification"))
+	}
+	team, err := codexBarTeamID(ctx, path)
+	if err != nil {
+		return signatureCommandError(ctx, err, codexBarUnverified("CodexBar CLI signing identity could not be read"))
+	}
+	if team != codexBarExpectedTeam {
+		return codexBarUnverified("CodexBar CLI was signed by an unexpected team")
+	}
+	return nil
+}
+
 // verifyCodexBarBinary resolves the CodexBar CLI, verifies its macOS code
 // signature and team identifier, and pins its SHA-256 against the allowlist
 // or a configured pin. It returns the resolved path, the binary fingerprint
@@ -88,34 +117,31 @@ func codexBarTeamID(ctx context.Context, path string) (string, error) {
 // "UNPINNED_CODESIGNED").
 func verifyCodexBarBinary(ctx context.Context, customPath, customHash string) (string, string, string, error) {
 	unverified := func(msg string) (string, string, string, error) {
-		return "", "", "", model.Error("CODEXBAR_BINARY_UNVERIFIED", "CODEXBAR_BINARY_UNVERIFIED: "+msg)
+		return "", "", "", codexBarUnverified(msg)
 	}
 	resolved, err := resolveCodexBarBinary(customPath)
 	if err != nil {
 		return unverified("CodexBar CLI not found")
 	}
-	if err := exec.CommandContext(ctx, codesignBin, "--verify", "--strict", resolved).Run(); err != nil {
-		return unverified("CodexBar CLI failed strict codesign verification")
-	}
-	team, err := codexBarTeamID(ctx, resolved)
-	if err != nil {
-		return unverified("CodexBar CLI signing identity could not be read")
-	}
-	if team != codexBarExpectedTeam {
-		return unverified("CodexBar CLI was signed by an unexpected team")
+	signatureErr := codexBarSignature(ctx, resolved)
+	if signatureErr != nil && customHash == "" {
+		return "", "", "", signatureErr
 	}
 	fp, err := Fingerprint(resolved)
 	if err != nil {
 		return unverified("CodexBar CLI fingerprint failed")
 	}
+	if customHash != "" && !strings.EqualFold(fp, customHash) {
+		return unverified("CodexBar CLI does not match the configured binary pin")
+	}
+	if signatureErr != nil {
+		return "", "", "", signatureErr
+	}
 	if version, pinned := knownCodexBarHashes[fp]; pinned {
 		return resolved, fp, version, nil
 	}
 	if customHash != "" {
-		if fp == customHash {
-			return resolved, fp, "CONFIGURED", nil
-		}
-		return unverified("CodexBar CLI does not match the configured binary pin")
+		return resolved, fp, "CONFIGURED", nil
 	}
 	return resolved, fp, codexBarUnpinned, nil
 }
@@ -123,14 +149,24 @@ func verifyCodexBarBinary(ctx context.Context, customPath, customHash string) (s
 // ReadCodexBar runs the existing account's documented usage command. Only
 // normalized quota windows leave this function.
 func ReadCodexBar(ctx context.Context, provider string, agy model.ProviderConfig, expectedAccount, binarySHA256 string) []Quota {
+	return readCodexBar(ctx, provider, agy, expectedAccount, binarySHA256, "")
+}
+
+func readCodexBar(ctx context.Context, provider string, agy model.ProviderConfig, expectedAccount, binarySHA256, observerPath string) []Quota {
 	unknown := func(reason string) []Quota {
 		q := UnknownQuota(provider)
 		q.Reason = reason
 		return []Quota{q}
 	}
-	cliPath, _, _, err := verifyCodexBarBinary(ctx, "", binarySHA256)
+	verificationFailure := func(err error, reason string) []Quota {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return unknown("USAGE_UNAVAILABLE")
+		}
+		return unknown(reason)
+	}
+	cliPath, _, _, err := verifyCodexBarBinary(ctx, observerPath, binarySHA256)
 	if err != nil {
-		return unknown("CODEXBAR_BINARY_UNVERIFIED")
+		return verificationFailure(err, "CODEXBAR_BINARY_UNVERIFIED")
 	}
 	source, providerArg := "oauth", "codex"
 	agyPath := ""
@@ -141,7 +177,7 @@ func ReadCodexBar(ctx context.Context, provider string, agy model.ProviderConfig
 	case "agy":
 		source, providerArg = "cli", "antigravity"
 		if _, err := verifyAGY(ctx, agy); err != nil {
-			return unknown("AGY_BINARY_UNVERIFIED")
+			return verificationFailure(err, "AGY_BINARY_UNVERIFIED")
 		}
 		agyPath = agy.Path
 	default:
@@ -161,7 +197,7 @@ func ReadCodexBar(ctx context.Context, provider string, agy model.ProviderConfig
 		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 		defer cancel()
 		if _, err := verifyAGY(checkCtx, agy); err != nil {
-			return unknown("AGY_BINARY_UNVERIFIED")
+			return verificationFailure(err, "AGY_BINARY_UNVERIFIED")
 		}
 	}
 	if err != nil || ctx.Err() != nil {
@@ -173,7 +209,7 @@ func ReadCodexBar(ctx context.Context, provider string, agy model.ProviderConfig
 	}
 	for i := range rows {
 		if rows[i].State == "UNKNOWN" {
-			rows[i].Reason = "USAGE_UNAVAILABLE"
+			rows[i].Reason = "USAGE_UNVERIFIED"
 		}
 	}
 	return rows

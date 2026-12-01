@@ -22,11 +22,12 @@ import (
 )
 
 type Registry struct {
-	Candidates []model.Capability
-	agy        model.ProviderConfig
-	codex      model.ProviderConfig
-	claude     model.ProviderConfig
-	cliPaths   map[string]string
+	RefreshOpenCode func(context.Context) ([]model.Capability, error)
+	Candidates      []model.Capability
+	agy             model.ProviderConfig
+	codex           model.ProviderConfig
+	claude          model.ProviderConfig
+	cliPaths        map[string]string
 }
 
 var defaultCodexModels = []string{
@@ -183,6 +184,10 @@ func New(c model.Config) Registry {
 			}
 		}
 	}
+	if slices.ContainsFunc(c.Providers, refreshableConfig) {
+		cfg := slices.Clone(c.Providers)
+		r.RefreshOpenCode = func(ctx context.Context) ([]model.Capability, error) { return refreshOpenCode(ctx, cfg) }
+	}
 	r.addAuditedModels(c.ModelAudit, time.Now().UTC())
 	for i := range r.Candidates {
 		c := &r.Candidates[i]
@@ -207,12 +212,7 @@ func New(c model.Config) Registry {
 		if c.Provider == "opencode" {
 			c.OpenCodeEndpoint = model.OpenCodeFreeEndpoint
 			c.Cost = &model.CostEvidence{Policy: "FREE_ONLY", Status: "CATALOG_PREFLIGHT_REQUIRED", Account: model.OpenCodeAnonymous}
-			if c.AuditValidUntil == nil && c.Model == openCodeNativeModel && OpenCodeIdentityMatches(c.Model, c.Fingerprint) {
-				c.Quality = append(c.Quality, model.QualityEvidence{Role: "review", Tier: 2, Source: "LIVE_M2A_INDEPENDENT_REVIEW"})
-				if c.OpenCodeTransport == model.OpenCodeNativeReadAsk {
-					c.Quality = append(c.Quality, model.QualityEvidence{Role: "implementation", Tier: 2, Source: "LIVE_M2A_DETERMINISTIC_CHECK"})
-				}
-			}
+			c.Quality = openCodeQuality(*c)
 		}
 		if c.Provider == "codex" || c.Provider == "claude" {
 			for _, role := range []string{"implementation", "review", "planning", "architecture", "reasoning", "research"} {
@@ -385,6 +385,14 @@ func openCodeCapability(p model.ProviderConfig) model.Capability {
 	if p.AttestedAccount != "" {
 		c.OpenCodeAccount = p.AttestedAccount
 	}
+	if p.ExpectedBinarySHA256 == openCode241Fingerprint {
+		// Refresh publishes the concrete route only after both catalogs agree.
+		c.Reason = "OPENCODE_CURRENT_CATALOG_REQUIRED"
+		if !currentConfig(p) {
+			c.Reason = "OPENCODE_TRANSPORT_UNVERIFIED"
+		}
+		return c
+	}
 	if !openCodeTransportMatches(c.Model, c.OpenCodeTransport) {
 		c.Reason = "OPENCODE_TRANSPORT_UNVERIFIED"
 		return c
@@ -494,7 +502,7 @@ func AllowsTrustedLocal(c model.Capability) bool {
 	case "agy":
 		return c.AuditValidUntil == nil && AGYWorkerIdentityMatches(c.Model, c.Fingerprint)
 	case "opencode":
-		return c.OpenCodeTransport == model.OpenCodeNativeReadAsk && c.Model == openCodeNativeModel &&
+		return c.OpenCodeTransport == model.OpenCodeNativeReadAsk && c.Model == openCodeNativeModel && c.Fingerprint == openCodeFingerprint &&
 			OpenCodeIdentityMatches(c.Model, c.Fingerprint)
 	default:
 		return false
@@ -507,27 +515,15 @@ func (r Registry) RunTrustedLocal(ctx context.Context, dir, work string, c model
 		return execution.FixtureInput{}, model.Error("POLICY_DENIED", "invalid trusted-local provider or task")
 	}
 	switch c.Provider {
-	case "codex":
-		modelID := c.Model
-		if modelID == "" {
-			modelID = r.codex.Model
+	case "codex", "claude":
+		paths := t.AllowedPaths
+		if len(paths) == 0 {
+			paths = writePaths
 		}
-		effort := AdapterEffort(c, t)
-		res, err := runCodexCLI(ctx, work, modelID, effort, t.Objective, SandboxModeWorkspaceWrite, r.cliPath("codex", modelID))
-		if err != nil {
+		if err := execution.ValidateTrustedCLIContents(work, paths); err != nil {
 			return execution.FixtureInput{}, err
 		}
-		return execution.FixtureInput{Codex: &res.Evidence, Summary: res.Output}, nil
-	case "claude":
-		modelID := c.Model
-		if modelID == "" {
-			modelID = r.claude.Model
-		}
-		res, err := RunClaudeCLIWithEffort(ctx, work, modelID, AdapterEffort(c, t), t.Objective, SandboxModeWorkspaceWrite, r.cliPath("claude", modelID))
-		if err != nil {
-			return execution.FixtureInput{}, err
-		}
-		return execution.FixtureInput{Claude: &res.Evidence, Summary: res.Output}, nil
+		return r.runScopedCLI(ctx, dir, work, c, t, nil, writePaths, nil, SandboxModeWorkspaceWrite)
 	case "agy":
 		// Non-CLI provider: agy encodes effort in the model slug (e.g. -low/-medium/-high) and takes no separate effort flag.
 		return superviseAGY(ctx, dir, agyRequest{Config: r.agy, Task: t, Worktree: work, WritePaths: writePaths})
@@ -539,11 +535,11 @@ func (r Registry) RunTrustedLocal(ctx context.Context, dir, work string, c model
 
 func AllowsNativeChild(c model.Capability, t model.Task) bool {
 	return !t.NativeChild || !t.NativeChildBackground && c.Provider == "agy" && AGYIdentityMatches(c.Model, c.Fingerprint) ||
-		c.Provider == "opencode" && c.OpenCodeTransport == model.OpenCodeNativeReadAsk && OpenCodeIdentityMatches(c.Model, c.Fingerprint)
+		c.Provider == "opencode" && c.OpenCodeTransport == model.OpenCodeNativeReadAsk && c.Fingerprint == openCodeFingerprint && OpenCodeIdentityMatches(c.Model, c.Fingerprint)
 }
 
 func AllowsContinuation(c model.Capability, t model.Task) bool {
-	return t.FollowUp == "" || c.Provider == "agy" || c.Provider == "opencode" && c.OpenCodeTransport == model.OpenCodeNativeReadAsk
+	return t.FollowUp == "" || c.Provider == "agy" || c.Provider == "opencode" && c.OpenCodeTransport == model.OpenCodeNativeReadAsk && c.Fingerprint != openCode241Fingerprint
 }
 
 // RunPrivate accepts only the exact audited routes approved by the local operator.
@@ -572,7 +568,7 @@ func (r Registry) RunPrivate(ctx context.Context, dir string, c model.Capability
 }
 
 func (r Registry) Run(ctx context.Context, dir string, c model.Capability, t model.Task, contextFiles map[string]string, handoffs []model.Handoff) (execution.FixtureInput, error) {
-	return r.RunWithFixtureHarness(ctx, dir, c, t, contextFiles, handoffs, nil)
+	return r.RunInWorkspace(ctx, dir, dir, c, t, contextFiles, handoffs, nil)
 }
 
 // UsesFixtureHarness selects an explicit, deterministic synthetic worker.
@@ -582,7 +578,8 @@ func UsesFixtureHarness(c model.Capability, t model.Task) bool {
 		t.Mode == "patch" && t.Objective == "fixture:harness"
 }
 
-func (r Registry) RunWithFixtureHarness(ctx context.Context, dir string, c model.Capability, t model.Task, contextFiles map[string]string, handoffs []model.Handoff, endpoint *execution.FixtureHarness) (execution.FixtureInput, error) {
+// RunInWorkspace keeps the scheduler lease in dir while native CLI edits run in work.
+func (r Registry) RunInWorkspace(ctx context.Context, dir, work string, c model.Capability, t model.Task, contextFiles map[string]string, handoffs []model.Handoff, endpoint *execution.FixtureHarness) (execution.FixtureInput, error) {
 	if (endpoint != nil) != UsesFixtureHarness(c, t) || (endpoint != nil && len(handoffs) != 0) {
 		return execution.FixtureInput{}, model.Error("POLICY_DENIED", "fixture harness requires a standalone synthetic implementation")
 	}
@@ -601,36 +598,12 @@ func (r Registry) RunWithFixtureHarness(ctx context.Context, dir string, c model
 	if len(handoffs) != 0 && !AllowsHandoff(c, t) {
 		return execution.FixtureInput{}, model.Error("POLICY_DENIED", "provider is not approved for this handoff")
 	}
-	if c.Provider == "codex" && c.Status == "available" {
+	if (c.Provider == "codex" || c.Provider == "claude") && c.Status == "available" {
 		sb := SandboxModeWorkspaceWrite
 		if t.Mode == "read_only" || t.Mode == "analysis" || t.Mode == "review" {
 			sb = SandboxModeReadOnly
 		}
-		modelID := c.Model
-		if modelID == "" {
-			modelID = r.codex.Model
-		}
-		effort := AdapterEffort(c, t)
-		res, err := runCodexCLI(ctx, dir, modelID, effort, t.Objective, sb, r.cliPath("codex", modelID))
-		if err != nil {
-			return execution.FixtureInput{}, err
-		}
-		return execution.FixtureInput{Codex: &res.Evidence, Summary: res.Output}, nil
-	}
-	if c.Provider == "claude" && c.Status == "available" {
-		sb := SandboxModeWorkspaceWrite
-		if t.Mode == "read_only" || t.Mode == "analysis" || t.Mode == "review" {
-			sb = SandboxModeReadOnly
-		}
-		modelID := c.Model
-		if modelID == "" {
-			modelID = r.claude.Model
-		}
-		res, err := RunClaudeCLIWithEffort(ctx, dir, modelID, AdapterEffort(c, t), t.Objective, sb, r.cliPath("claude", modelID))
-		if err != nil {
-			return execution.FixtureInput{}, err
-		}
-		return execution.FixtureInput{Claude: &res.Evidence, Summary: res.Output}, nil
+		return r.runScopedCLI(ctx, dir, work, c, t, contextFiles, nil, handoffs, sb)
 	}
 	// Non-CLI providers below do not take a separate reasoning-effort parameter:
 	// - agy encodes effort in the model slug itself (e.g. -low/-medium/-high).
@@ -652,7 +625,7 @@ func (r Registry) RunWithFixtureHarness(ctx context.Context, dir string, c model
 	}
 	if c.Provider == "opencode" && c.Status == "available" && c.Mode == "tool_free" &&
 		(c.OpenCodeAccount == "" || c.OpenCodeAccount == model.OpenCodeAnonymous) && OpenCodeIdentityMatches(c.Model, c.Fingerprint) &&
-		(openCodeTransportMatches(c.Model, c.OpenCodeTransport) || c.AuditValidUntil != nil && c.OpenCodeTransport == model.OpenCodeNativeReadAsk) {
+		openCodeRouteTransport(c) {
 		return runOpenCode(ctx, dir, c, t, contextFiles, handoffs, nil)
 	}
 	if c.Mode != "fixture" || c.Status != "available" {
@@ -795,6 +768,9 @@ func MatchesCostReceipt(c model.Capability, t model.Task) bool {
 		Provider: c.Provider, Model: c.Model, Fingerprint: c.Fingerprint, Adapter: c.Mode,
 		Transport: c.OpenCodeTransport, Endpoint: c.OpenCodeEndpoint, Account: c.Cost.Account, Scope: t.AttemptScope(),
 	}
+	if c.Provider == "opencode" {
+		expected.OpenCodeCatalogSHA256 = c.OpenCodeCatalogSHA256
+	}
 	return *c.Cost.VerifiedRoute == expected
 }
 
@@ -828,5 +804,5 @@ func FreeRouteIdentity(c model.Capability) bool {
 	accountMatches, _ := (model.PrivateRoute{ExpectedAccount: model.OpenCodeAnonymous}).AccountMatches(c)
 	return c.Provider == "opencode" && c.Mode == "tool_free" && OpenCodeIdentityMatches(c.Model, c.Fingerprint) &&
 		accountMatches && c.OpenCodeAccount == model.OpenCodeAnonymous && c.OpenCodeEndpoint == model.OpenCodeFreeEndpoint &&
-		(openCodeTransportMatches(c.Model, c.OpenCodeTransport) || c.AuditValidUntil != nil && c.OpenCodeTransport == model.OpenCodeNativeReadAsk)
+		openCodeRouteTransport(c)
 }

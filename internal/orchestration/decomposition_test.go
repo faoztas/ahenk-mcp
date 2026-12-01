@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/faoztas/ahenk-mcp/internal/model"
+	"github.com/faoztas/ahenk-mcp/internal/providers"
 	"github.com/faoztas/ahenk-mcp/internal/store"
 )
 
@@ -91,5 +92,50 @@ func TestPlanExpansionIsAtomicAndFenced(t *testing.T) {
 	rows, err = db.All()
 	if err != nil || len(rows) != 4 {
 		t.Fatalf("wrong durable graph %+v %v", rows, err)
+	}
+}
+
+func TestPlannedWorkerDepthSurvivesRestart(t *testing.T) {
+	parent, repo := testPlanningParent()
+	parent.Task.WorkerDepth, parent.Task.MaxDepth = 2, 3
+	children, err := buildPlan(parent, repo, testPlan, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "state")
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, child := range children {
+		parent.Children = append(parent.Children, child.ID)
+	}
+	_, err = db.Insert(append([]model.Job{parent}, children...), "depth")
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err = store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cfg := model.Config{StateDir: path, Repositories: map[string]model.Repo{parent.RepoID: repo}}
+	engine, err := New(cfg, db, providers.Registry{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	if _, err := engine.Resume(parent.ID, "resume"); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := db.All()
+	if err != nil || len(jobs) != len(children)+1 {
+		t.Fatalf("reload: %d jobs, %v", len(jobs), err)
+	}
+	for _, job := range jobs {
+		if job.Task.WorkerDepth != 2 || job.Task.MaxDepth != 3 {
+			t.Errorf("job %s: depth/limit = %d/%d", job.Key, job.Task.WorkerDepth, job.Task.MaxDepth)
+		}
 	}
 }

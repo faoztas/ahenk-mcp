@@ -222,3 +222,41 @@ func TestComplexityPresenceAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestObjectiveOnlyBudgetSurvivesReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		deadline   int
+		wantBudget time.Duration
+	}{{"tight", 100, 0}, {"ample", 300, 112500 * time.Millisecond}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := validatedIntentEngine(t, tc.deadline)
+			s := model.Submission{RepoID: "test-repo", RequestID: "objective", Task: model.Task{Objective: "Answer the question"}}
+			j, initial, err := e.SubmitAutoRouted(s, "coding", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (initial != nil) != (tc.wantBudget > 0) {
+				t.Errorf("initial decision disagrees with intended budget: %+v", initial)
+			}
+			if err := e.Close(); err != nil {
+				t.Fatal(err)
+			}
+			restarted, err := New(e.cfg, e.db, e.reg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restarted.Close()
+			restarted.stop()
+			restarted.wg.Wait()
+			replay, route, err := restarted.SubmitAutoRouted(s, "coding", nil)
+			if err != nil || replay.ID != j.ID || (route != nil) != (initial != nil) {
+				t.Fatal("replay", err)
+			}
+			c, budget := restarted.route(&replay, replay.CreatedAt)
+			if replay.Task.Mode != "read_only" || replay.RepositoryContextAuthorized || (c.Provider != "") != (tc.wantBudget > 0) || budget != tc.wantBudget || len(replay.Route) == 0 || replay.Route[0].EstimateSeconds != 90 {
+				t.Errorf("reloaded dispatch: mode %s budget %v route %+v", replay.Task.Mode, budget, replay.Route)
+			}
+		})
+	}
+}

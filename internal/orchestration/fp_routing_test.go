@@ -183,7 +183,7 @@ func TestOpenCode429FastFallbackToCheapTier(t *testing.T) {
 	e := fpRoutingFixture(now)
 	j := fpRoutingJob(now, "")
 	j.Task.PreferredProvider = "opencode"
-	j.Task.PreferredModel = "free-a"
+	j.Task.PreferredModel = ""
 	limited := model.Attempt{Provider: "opencode", Model: "free-a", Code: "RATE_LIMIT", FinishedAt: &now, RetryAfterMS: 600_000}
 	e.rememberOpenCodeHealth(&limited)
 	j.Attempts = []model.Attempt{limited}
@@ -671,6 +671,72 @@ func TestProfileCLIReliabilityRecovers(t *testing.T) {
 			ev.TerminalVerified = true
 			if got := e.workerReliability(c, now); got != 1 {
 				t.Fatalf("verified success left reliability %d", got)
+			}
+		})
+	}
+}
+
+func TestPriceReceiptRequiresCurrentCatalog(t *testing.T) {
+	now := capacityClock
+	e, j := profileFixture(now)
+	c := e.reg.Candidates[2]
+	c.OpenCodeCatalogSHA256 = model.Hash([]byte("current catalog"))
+	if got := e.profileCost(c, j.Task, now); got != "unknown" {
+		t.Errorf("old direct receipt priced changed catalog as %s", got)
+	}
+	c.Cost.VerifiedRoute.OpenCodeCatalogSHA256 = c.OpenCodeCatalogSHA256
+	if got := e.profileCost(c, j.Task, now); got != "free" {
+		t.Errorf("current direct receipt classified as %s", got)
+	}
+	historical := *c.Cost
+	c.Cost = &model.CostEvidence{Policy: "FREE_ONLY", Account: model.OpenCodeAnonymous, Status: "ZERO_PRICE_CATALOG", Documented: "VERIFIED", RuntimeVerified: "UNKNOWN"}
+	scope, zero := j.Task.AttemptScope(), 0.0
+	prev := model.Attempt{
+		Provider: c.Provider, Model: c.Model, Fingerprint: c.Fingerprint, OpenCodeAccount: c.OpenCodeAccount,
+		OpenCodeEndpoint: c.OpenCodeEndpoint, OpenCodeTransport: c.OpenCodeTransport, OpenCodeCatalogSHA256: c.OpenCodeCatalogSHA256,
+		EffectiveScope: &scope, Cost: &historical,
+	}
+	observed := model.OpenCodeRunEvidence{Model: c.Model, PromptSent: true, GuardVerified: true, TerminalVerified: true, ReportedCost: &zero, Cost: &historical}
+	at := now.Add(-time.Minute)
+	prev.FinishedAt = &at
+	for _, tc := range []struct {
+		name    string
+		receipt *model.CostEvidence
+	}{
+		{"missing", nil},
+		{"wrong scope", &model.CostEvidence{Policy: "FREE_ONLY", Account: model.OpenCodeAnonymous, Status: "ZERO_PRICE_CATALOG", Documented: "VERIFIED", RuntimeVerified: "VERIFIED", VerifiedRoute: fixtureCostRoute(c, model.Task{Mode: "patch", DataClass: "synthetic"})}},
+	} {
+		t.Run("provider receipt "+tc.name, func(t *testing.T) {
+			ev := observed
+			ev.Cost = tc.receipt
+			prev.OpenCode = &ev
+			e.jobs = map[string]model.Job{"prior": {Status: model.Completed, Attempts: []model.Attempt{prev}}}
+			if got := e.profileCost(c, j.Task, now); got != "unknown" {
+				t.Fatalf("attempt-level cost substituted for %s provider receipt: %s", tc.name, got)
+			}
+		})
+	}
+	prev.OpenCode = &observed
+	for _, tc := range []struct {
+		name, catalog string
+		age           time.Duration
+		want          string
+	}{
+		{"no receipt", "", 0, "unknown"},
+		{"exact", c.OpenCodeCatalogSHA256, time.Minute, "free"},
+		{"previous catalog", model.Hash([]byte("previous catalog")), time.Minute, "unknown"},
+		{"expired", c.OpenCodeCatalogSHA256, 24 * time.Hour, "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e.jobs = nil
+			if tc.catalog != "" {
+				attempt := prev
+				at := now.Add(-tc.age)
+				attempt.FinishedAt, attempt.OpenCodeCatalogSHA256 = &at, tc.catalog
+				e.jobs = map[string]model.Job{"prior": {Status: model.Completed, Attempts: []model.Attempt{attempt}}}
+			}
+			if got := e.profileCost(c, j.Task, now); got != tc.want {
+				t.Fatalf("cost class %s want %s", got, tc.want)
 			}
 		})
 	}

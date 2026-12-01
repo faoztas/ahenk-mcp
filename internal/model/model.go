@@ -172,9 +172,13 @@ type Task struct {
 	TargetEffort          string   `json:"target_effort,omitempty"`
 	Variant               string   `json:"variant,omitempty"`
 	MaxDepth              int      `json:"max_depth,omitempty"`
-	Category              string   `json:"category,omitempty"`
-	Complexity            float64  `json:"complexity,omitempty"`
-	HasComplexity         bool     `json:"-"`
+	// ObjectiveOnlyInput is set on the projected adapter task by the scheduler.
+	ObjectiveOnlyInput bool `json:"-"`
+	// WorkerDepth is assigned at admission. Zero denotes a legacy or direct task.
+	WorkerDepth   int     `json:"-"`
+	Category      string  `json:"category,omitempty"`
+	Complexity    float64 `json:"complexity,omitempty"`
+	HasComplexity bool    `json:"-"`
 }
 
 type HandoffFrom struct {
@@ -232,8 +236,10 @@ type Item struct {
 }
 
 type Submission struct {
-	RequestID string `json:"request_id"`
-	RepoID    string `json:"repo_id"`
+	// Normalization records when class or path scope was inferred.
+	ObjectiveOnly bool   `json:"objective_only,omitempty"`
+	RequestID     string `json:"request_id"`
+	RepoID        string `json:"repo_id"`
 	Task
 }
 
@@ -242,8 +248,12 @@ func SubmissionIntentDigest(s Submission) string {
 	return "v2:" + Digest(struct {
 		Submission
 		HasComplexity bool `json:"has_complexity,omitempty"`
-	}{Submission: s, HasComplexity: s.HasComplexity || s.Complexity != 0})
+		ParentDepth   int  `json:"parent_depth,omitempty"`
+	}{Submission: s, HasComplexity: s.HasComplexity || s.Complexity != 0, ParentDepth: max(0, s.WorkerDepth-1)})
 }
+
+// ErrInferredPatch leaves a normalized identity for historical receipt lookup only.
+var ErrInferredPatch = Error("POLICY_DENIED", "a patch requires an explicit data class and path scope")
 
 func (s *Submission) Normalize(defaultCwd string, cfg *Config) error {
 	if s.Task.Objective == "" {
@@ -254,6 +264,8 @@ func (s *Submission) Normalize(defaultCwd string, cfg *Config) error {
 		rand.Read(rb)
 		s.RequestID = fmt.Sprintf("req-%d-%x", time.Now().UnixNano(), rb)
 	}
+	alreadyObjectiveOnly := s.ObjectiveOnly
+	pathsSpecified := len(s.Task.AllowedPaths) > 0
 	if len(s.Task.AllowedPaths) == 0 {
 		if cfg != nil && s.RepoID != "" {
 			if repo, ok := cfg.Repositories[s.RepoID]; ok && len(repo.AllowedPaths) > 0 {
@@ -267,10 +279,8 @@ func (s *Submission) Normalize(defaultCwd string, cfg *Config) error {
 	if len(s.Task.Acceptance) == 0 {
 		s.Task.Acceptance = []Check{{ID: "default", Description: "Complete task objective"}}
 	}
-	if s.Task.Mode == "" {
-		s.Task.Mode = "patch"
-	}
 	if s.Task.DataClass == "" {
+		s.ObjectiveOnly = true
 		if cfg != nil && s.RepoID != "" {
 			if repo, ok := cfg.Repositories[s.RepoID]; ok && repo.PrivateSource != nil {
 				s.Task.DataClass = "repository_internal"
@@ -279,6 +289,15 @@ func (s *Submission) Normalize(defaultCwd string, cfg *Config) error {
 		if s.Task.DataClass == "" {
 			s.Task.DataClass = "synthetic"
 		}
+	}
+	if !pathsSpecified {
+		s.ObjectiveOnly = true
+	}
+	if s.ObjectiveOnly && !alreadyObjectiveOnly && s.Mode == "patch" {
+		return ErrInferredPatch
+	}
+	if s.Mode == "" {
+		s.Mode = "patch"
 	}
 	return nil
 }
@@ -323,7 +342,7 @@ type DelegateTaskInput struct {
 	RequestID          string      `json:"request_id,omitempty" jsonschema:"Optional idempotency request ID. Auto-generated if omitted."`
 	RepoID             string      `json:"repo_id,omitempty" jsonschema:"Optional registered repository ID. Auto-detected from cwd/git root if omitted."`
 	Cwd                string      `json:"cwd,omitempty" jsonschema:"Optional working directory. Auto-detected from current git root if omitted."`
-	AllowedPaths       []string    `json:"allowed_paths,omitempty" jsonschema:"Optional relative paths scoped for edits. Defaults to whole repository ['.'] if omitted."`
+	AllowedPaths       []string    `json:"allowed_paths,omitempty" jsonschema:"Repository-relative paths for source access. Supply these and data_class explicitly to authorize repository context."`
 	Acceptance         []Check     `json:"acceptance,omitempty" jsonschema:"Optional acceptance criteria. Defaults to single generic check if omitted."`
 	DataClass          string      `json:"data_class,omitempty" jsonschema:"Data sensitivity classification: 'public', 'synthetic', 'repository_internal'."`
 	WaitTimeoutSeconds int         `json:"wait_timeout_seconds,omitempty" jsonschema:"Max wait duration in seconds for execution_mode:'wait' (default 300s)."`
@@ -534,52 +553,12 @@ func (in *DelegateTaskInput) Normalize(defaultCwd string, cfg *Config) (Submissi
 	}
 	waitTimeout := time.Duration(timeoutSec) * time.Second
 
-	reqID := in.RequestID
-	if reqID == "" {
-		rb := make([]byte, 4)
-		rand.Read(rb)
-		reqID = fmt.Sprintf("req-%d-%x", time.Now().UnixNano(), rb)
-	}
-
 	taskMode := in.Mode
 	if taskMode == "wait" || taskMode == "async" {
 		taskMode = ""
 	}
-	if taskMode == "" {
-		if in.Isolation == "read_only" || in.Role == "research" || in.Role == "review" {
-			taskMode = "read_only"
-		} else {
-			taskMode = "patch"
-		}
-	}
-
-	allowedPaths := in.AllowedPaths
-	if len(allowedPaths) == 0 {
-		if cfg != nil && in.RepoID != "" {
-			if repo, ok := cfg.Repositories[in.RepoID]; ok && len(repo.AllowedPaths) > 0 {
-				allowedPaths = slices.Clone(repo.AllowedPaths)
-			}
-		}
-		if len(allowedPaths) == 0 {
-			allowedPaths = []string{"."}
-		}
-	}
-
-	acceptance := in.Acceptance
-	if len(acceptance) == 0 {
-		acceptance = []Check{{ID: "default", Description: "Complete task objective"}}
-	}
-
-	dataClass := in.DataClass
-	if dataClass == "" {
-		if cfg != nil && in.RepoID != "" {
-			if repo, ok := cfg.Repositories[in.RepoID]; ok && repo.PrivateSource != nil {
-				dataClass = "repository_internal"
-			}
-		}
-		if dataClass == "" {
-			dataClass = "synthetic"
-		}
+	if taskMode == "" && (in.Isolation == "read_only" || in.Role == "research" || in.Role == "review") {
+		taskMode = "read_only"
 	}
 
 	preferredProvider := in.PreferredProvider
@@ -602,7 +581,7 @@ func (in *DelegateTaskInput) Normalize(defaultCwd string, cfg *Config) (Submissi
 	}
 
 	sub := Submission{
-		RequestID: reqID,
+		RequestID: in.RequestID,
 		RepoID:    in.RepoID,
 		Task: Task{
 			RoutingProfile:        in.RoutingProfile,
@@ -616,10 +595,10 @@ func (in *DelegateTaskInput) Normalize(defaultCwd string, cfg *Config) (Submissi
 			FollowUp:              in.FollowUp,
 			ExecutionProfile:      in.ExecutionProfile,
 			Objective:             objective,
-			Acceptance:            acceptance,
-			AllowedPaths:          allowedPaths,
+			Acceptance:            in.Acceptance,
+			AllowedPaths:          in.AllowedPaths,
 			Mode:                  taskMode,
-			DataClass:             dataClass,
+			DataClass:             in.DataClass,
 			TaskClass:             in.TaskClass,
 			Risk:                  in.Risk,
 			Priority:              in.Priority,
@@ -637,6 +616,9 @@ func (in *DelegateTaskInput) Normalize(defaultCwd string, cfg *Config) (Submissi
 			Complexity:            in.Complexity,
 			HasComplexity:         in.HasComplexity,
 		},
+	}
+	if err := sub.Normalize(defaultCwd, cfg); err != nil {
+		return sub, execMode, waitTimeout, err
 	}
 	return sub, execMode, waitTimeout, nil
 }
@@ -685,6 +667,7 @@ func (w WaitJobsInput) Normalize() (WaitJobsInput, error) {
 }
 
 type Batch struct {
+	WorkerDepth    int            `json:"-"` // Shared by all items admitted in this session.
 	RoutingProfile RoutingProfile `json:"routing_profile,omitempty"`
 
 	RequestID           string   `json:"request_id"`
@@ -709,7 +692,8 @@ func BatchIntentDigest(b Batch) string {
 	return "v2:batch:" + Digest(struct {
 		Batch
 		ExplicitZeroItems []string `json:"explicit_zero_items,omitempty"`
-	}{b, zeros})
+		ParentDepth       int      `json:"parent_depth,omitempty"`
+	}{b, zeros, max(0, b.WorkerDepth-1)})
 }
 
 // BatchInput is the MCP wire form. Batch retains standard decoding for callers
@@ -1247,6 +1231,7 @@ type Checkpoint struct {
 
 // AttemptScope is the task scope sent to the adapter after planner transformation.
 type AttemptScope struct {
+	ObjectiveOnly    bool   `json:"objective_only,omitempty"`
 	Mode             string `json:"mode"`
 	ExecutionProfile string `json:"execution_profile"`
 	DataClass        string `json:"data_class"`
@@ -1255,7 +1240,7 @@ type AttemptScope struct {
 }
 
 func (t Task) AttemptScope() AttemptScope {
-	return AttemptScope{Mode: t.Mode, ExecutionProfile: t.ExecutionProfile, DataClass: t.DataClass, NativeChild: t.NativeChild, FollowUp: t.FollowUp != ""}
+	return AttemptScope{ObjectiveOnly: t.ObjectiveOnlyInput, Mode: t.Mode, ExecutionProfile: t.ExecutionProfile, DataClass: t.DataClass, NativeChild: t.NativeChild, FollowUp: t.FollowUp != ""}
 }
 
 type RetryHint struct {
@@ -1274,10 +1259,21 @@ type OpenCodeCircuitDecision struct {
 	Until    *time.Time `json:"until,omitempty"`
 }
 
+// ScopedExecutionProfile binds a discovered worker profile to its effective route.
+type ScopedExecutionProfile struct {
+	TaskClass string    `json:"task_class,omitempty"`
+	Route     CostRoute `json:"route"`
+	Name      string    `json:"name"`
+	Status    string    `json:"status"`
+}
+
 type Attempt struct {
-	OpenCodeCircuit *OpenCodeCircuitDecision `json:"opencode_circuit,omitempty"`
-	ResolvedEffort  string                   `json:"resolved_effort,omitempty"`
-	EffectiveScope  *AttemptScope            `json:"effective_scope,omitempty"`
+	ObservedInput         *WorkerInputDigest       `json:"observed_input,omitempty"`
+	ObservedAGYProfile    *ScopedExecutionProfile  `json:"observed_agy_profile,omitempty"`
+	OpenCodeCatalogSHA256 string                   `json:"opencode_catalog_sha256,omitempty"`
+	OpenCodeCircuit       *OpenCodeCircuitDecision `json:"opencode_circuit,omitempty"`
+	ResolvedEffort        string                   `json:"resolved_effort,omitempty"`
+	EffectiveScope        *AttemptScope            `json:"effective_scope,omitempty"`
 	// ProbeID identifies an in-process half-open circuit acquisition.
 	ProbeID                uint64               `json:"-"`
 	RateLimitSuppressed    bool                 `json:"rate_limit_suppressed,omitempty"`
@@ -1392,10 +1388,11 @@ type NativeChildEvidence struct {
 }
 
 type AGYReserveEvidence struct {
-	Bucket     string     `json:"bucket"`
-	Remaining  float64    `json:"remaining_percent"`
-	ResetAt    *time.Time `json:"reset_at,omitempty"`
-	ObservedAt time.Time  `json:"observed_at"`
+	WindowMinutes int        `json:"window_minutes,omitempty"`
+	Bucket        string     `json:"bucket"`
+	Remaining     float64    `json:"remaining_percent"`
+	ResetAt       *time.Time `json:"reset_at,omitempty"`
+	ObservedAt    time.Time  `json:"observed_at"`
 }
 type AGYRunEvidence struct {
 	// Only sample-derived identity is replayable. Older reserve_account_sha256
@@ -1424,7 +1421,6 @@ type AGYRunEvidence struct {
 
 type CLIRunEvidence struct {
 	SessionSHA256    string         `json:"session_sha256,omitempty"`
-	Summary          string         `json:"summary,omitempty"`
 	StartupVerified  bool           `json:"startup_verified,omitempty"`
 	TerminalVerified bool           `json:"terminal_verified,omitempty"`
 	InputTokens      int64          `json:"input_tokens,omitempty"`
@@ -1444,6 +1440,7 @@ type LocalRunEvidence struct {
 }
 
 type OpenCodeRunEvidence struct {
+	Cost             *CostEvidence        `json:"cost,omitempty"`
 	NativeChild      *NativeChildEvidence `json:"native_child,omitempty"`
 	Session          *SessionEvidence     `json:"session,omitempty"`
 	ObservedTools    map[string]int       `json:"observed_tools,omitempty"`
@@ -1460,14 +1457,15 @@ type OpenCodeRunEvidence struct {
 
 // CostRoute identifies the worker and task scope that supplied a direct receipt.
 type CostRoute struct {
-	Provider    string       `json:"provider"`
-	Model       string       `json:"model"`
-	Fingerprint string       `json:"fingerprint"`
-	Adapter     string       `json:"adapter"`
-	Transport   string       `json:"transport,omitempty"`
-	Endpoint    string       `json:"endpoint,omitempty"`
-	Account     string       `json:"account"`
-	Scope       AttemptScope `json:"scope"`
+	OpenCodeCatalogSHA256 string       `json:"opencode_catalog_sha256,omitempty"`
+	Provider              string       `json:"provider"`
+	Model                 string       `json:"model"`
+	Fingerprint           string       `json:"fingerprint"`
+	Adapter               string       `json:"adapter"`
+	Transport             string       `json:"transport,omitempty"`
+	Endpoint              string       `json:"endpoint,omitempty"`
+	Account               string       `json:"account"`
+	Scope                 AttemptScope `json:"scope"`
 }
 
 type CostEvidence struct {
@@ -1496,10 +1494,12 @@ type Result struct {
 }
 
 type OpenCodeRoute struct {
-	Model             string `json:"model"`
-	Account           string `json:"account"`
-	Fingerprint       string `json:"fingerprint"`
-	OpenCodeTransport string `json:"opencode_transport,omitempty"`
+	OpenCodeEndpoint      string `json:"opencode_endpoint,omitempty"`
+	OpenCodeCatalogSHA256 string `json:"opencode_catalog_sha256,omitempty"`
+	Model                 string `json:"model"`
+	Account               string `json:"account"`
+	Fingerprint           string `json:"fingerprint"`
+	OpenCodeTransport     string `json:"opencode_transport,omitempty"`
 }
 
 type InitialRoute struct {
@@ -1519,6 +1519,11 @@ type InitialRoute struct {
 }
 
 type Job struct {
+	// Historical rows lack positive provenance for a defaulted synthetic classification.
+	RepositoryContextAuthorized bool `json:"repository_context_authorized,omitempty"`
+	// IntendedMode retains the normalized scheduling budget when the worker is restricted to read-only.
+	IntendedMode string `json:"intended_mode,omitempty"`
+
 	RoutingProfile           RoutingProfile `json:"routing_profile,omitempty"`
 	RoutingProfileSource     string         `json:"routing_profile_source,omitempty"`
 	RoutingPreferenceWarning string         `json:"routing_preference_warning,omitempty"`

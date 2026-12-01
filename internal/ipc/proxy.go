@@ -18,8 +18,21 @@ var ErrLeaderDisconnected = errors.New("IPC leader disconnected. Reconnect to st
 // RunProxy relays one MCP session to the leader and owns the input stream.
 // If the leader disappears, a new connection must negotiate its own session.
 func RunProxy(ctx context.Context, stateDir string, in io.ReadCloser, out io.Writer) error {
-	defer in.Close()
+	return runProxy(ctx, stateDir, in, out, "")
+}
 
+// RunScopedProxy negotiates identity and session limits before consuming stdio.
+func RunScopedProxy(ctx context.Context, stateDir string, in io.ReadCloser, out io.Writer, scope string) error {
+	if len(scope) != 64 {
+		return ErrOwnerUnavailable
+	}
+	return runProxy(ctx, stateDir, in, out, scope)
+}
+
+func runProxy(ctx context.Context, stateDir string, in io.ReadCloser, out io.Writer, scope string) error {
+	if scope == "" {
+		defer in.Close()
+	}
 	deadline := time.Now().Add(2 * time.Second)
 	var conn net.Conn
 	var err error
@@ -29,7 +42,10 @@ func RunProxy(ctx context.Context, stateDir string, in io.ReadCloser, out io.Wri
 			break
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%w: %v", ErrLeaderDisconnected, err)
+			if scope == "" {
+				return fmt.Errorf("%w: %v", ErrLeaderDisconnected, err)
+			}
+			return ErrOwnerUnavailable
 		}
 		select {
 		case <-ctx.Done():
@@ -41,6 +57,15 @@ func RunProxy(ctx context.Context, stateDir string, in io.ReadCloser, out io.Wri
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 
+	if scope != "" {
+		if err := openSession(conn, scope); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return ErrOwnerUnavailable
+		}
+		defer in.Close()
+	}
 	var clientEOF atomic.Bool
 	go func() {
 		if _, err := io.Copy(conn, in); err != nil {

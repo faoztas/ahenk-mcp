@@ -4,11 +4,15 @@
 package providers
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"encoding/json/jsontext"
+	strict "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/user"
@@ -409,6 +413,66 @@ type openCodeNativeMessage struct {
 	} `json:"tokens"`
 }
 
+// The terminal receipt is derived from these wire fields. Reject aliases even
+// when a canonical field is also present. Exact duplicate keys are rejected by
+// the token decoder, including duplicates with escaped spellings.
+var nativeReceiptFields = strings.Fields("type id parentID messageID sessionID text agent model providerID variant content finish outcome cost error retry time created completed tokens input output reasoning")
+
+func checkNativeReceiptKeys(data []byte) error {
+	decoder := jsontext.NewDecoder(bytes.NewReader(data))
+	for {
+		kind, index := decoder.StackIndex(decoder.StackDepth())
+		token, err := decoder.ReadToken()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if kind != '{' || index%2 != 0 || token.Kind() != '"' {
+			continue
+		}
+		name := token.String()
+		for _, canonical := range nativeReceiptFields {
+			if strings.EqualFold(name, canonical) {
+				if name != canonical {
+					return errors.New("ambiguous OpenCode terminal field")
+				}
+				break
+			}
+		}
+	}
+}
+
+// Preserve the cost lexeme until the exact-zero check. float64 alone rounds
+// positive subnormal amounts below its precision to zero.
+func (m *openCodeNativeMessage) UnmarshalJSON(b []byte) error {
+	type wire openCodeNativeMessage
+	var value struct {
+		*wire
+		Cost json.RawMessage `json:"cost"`
+	}
+	*m = openCodeNativeMessage{}
+	value.wire = (*wire)(m)
+	if err := checkNativeReceiptKeys(b); err != nil {
+		return err
+	}
+	if err := strict.Unmarshal(b, &value); err != nil {
+		return err
+	}
+	if len(value.Cost) == 0 || string(value.Cost) == "null" {
+		return nil
+	}
+	var amount float64
+	if err := json.Unmarshal(value.Cost, &amount); err != nil {
+		return err
+	}
+	if amount != 0 || exactZero.Match(value.Cost) {
+		m.Cost = &amount
+	}
+	return nil
+}
+
 type openCodeTurnHistory struct {
 	verified map[string]string
 	idle     string
@@ -478,6 +542,9 @@ func (o openCodeRuntime) waitNative(ctx context.Context, path, sessionID, messag
 		}
 		if err := o.request(ctx, http.MethodGet, fmt.Sprintf("%s/message?limit=%d", path, limit), nil, &messages); err != nil {
 			return out, err
+		}
+		if slices.ContainsFunc(messages.Data, func(m openCodeNativeMessage) bool { return m.SessionID != "" && m.SessionID != sessionID }) {
+			return out, model.Error("INVALID_OUTPUT", "OpenCode native message belongs to a different session")
 		}
 		if messages.Data == nil || len(messages.Data) >= limit {
 			return out, model.Error("INVALID_OUTPUT", "OpenCode native returned incomplete session history")

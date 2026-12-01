@@ -80,7 +80,7 @@ func (e *Engine) resolveHandoffs(j model.Job) ([]model.Handoff, error) {
 				}
 			}
 			var err error
-			content, err = e.readVerifiedDiff(source, source.Result.ArtifactID, int64(remaining))
+			content, err = e.readVerifiedDiff(source, source.ID, int64(remaining))
 			if err != nil {
 				return nil, invalid
 			}

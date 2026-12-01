@@ -195,6 +195,37 @@ func workfile(root *os.Root, name string) (*Version, error) {
 	return version(mode, b)
 }
 
+// ValidateTrustedCLIContents checks the effective worktree after any checkpoint
+// restoration. The scheduler supplies concrete scoped paths, including new files.
+func ValidateTrustedCLIContents(dir string, paths []string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	size := 0
+	for _, name := range paths {
+		if !model.ValidTrustedLocalPath(name) {
+			return model.Error("POLICY_DENIED", "invalid trusted-local file path")
+		}
+		v, err := workfile(root, name)
+		if err != nil {
+			return err
+		}
+		if v == nil {
+			continue
+		}
+		size += len(name) + len(v.Bytes)
+		if size > MaxContext {
+			return model.Error("CONTEXT_LIMIT", "trusted-local context exceeds size limit")
+		}
+		if model.ContainsPersonalData(v.Bytes) {
+			return model.Error("POLICY_DENIED", "trusted-local snapshot failed content classification")
+		}
+	}
+	return nil
+}
+
 func writeWorkfile(root *os.Root, name string, v *Version) error {
 	if err := root.MkdirAll(filepath.Dir(name), 0700); err != nil {
 		return err

@@ -43,7 +43,7 @@ func fetchOpenCodePublicCatalog(ctx context.Context) ([]byte, error) {
 	probe, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(probe, "/usr/bin/curl", "-q", "--proto", "=https", "--tlsv1.2", "--fail",
-		"--silent", "--max-time", "18", "--max-filesize", "16000000", openCodePublicCatalog)
+		"--header", "Cache-Control: no-cache", "--silent", "--max-time", "18", "--max-filesize", "16000000", openCodePublicCatalog)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
 	reader, err := cmd.StdoutPipe()
 	if err != nil {

@@ -91,18 +91,18 @@ func TestOpenCodeRetryAfterSurvivesSchedulerRestart(t *testing.T) {
 	defer e.Close()
 	quota := e.Quota("opencode")
 	if q := quotaForModel(t, quota, "free"); q.State != "UNKNOWN" || q.Remaining != nil || q.Reason != "RATE_LIMIT" || q.HealthScope != "model" ||
-		q.ResetAt == nil || !q.ResetAt.Equal(now.Add(time.Hour)) {
+		q.RetryAt == nil || !q.RetryAt.Equal(now.Add(time.Hour)) {
 		t.Fatalf("rate limit was not reported as a gate on unknown quota: %+v", q)
 	}
-	if q := quotaForModel(t, quota, "alternate"); q.ResetAt != nil {
+	if q := quotaForModel(t, quota, "alternate"); q.RetryAt != nil {
 		t.Fatalf("legacy inferred pool gate affected alternate: %+v", q)
 	}
 	jobs, err := db.All()
 	if err != nil || jobs[0].Attempts[0].HealthScope != "pool" {
 		t.Fatalf("historical attempt changed on load: %+v %v", jobs, err)
 	}
-	job := model.Job{RepoID: "demo", DeadlineAt: now.Add(2 * time.Hour), Task: model.Task{
-		Mode: "read_only", DataClass: "synthetic", PreferredProvider: "opencode", PreferredModel: "free",
+	job := model.Job{RepoID: "demo", DeadlineAt: now.Add(2 * time.Hour), InitialRoute: &model.InitialRoute{AutoRouted: true, Provider: "opencode", Model: "free"}, Task: model.Task{
+		Mode: "read_only", DataClass: "synthetic",
 	}}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -125,7 +125,7 @@ func TestOpenCodeModelLimitsRemainIndependentAfterRestart(t *testing.T) {
 		{Provider: "opencode", Model: third, Status: "available", Speed: "fast"},
 	}
 	job.DeadlineAt = now.Add(4 * time.Hour)
-	job.Task.PreferredModel = first
+	job.InitialRoute.Model = first
 
 	firstReset, secondReset := now.Add(2*time.Hour), now.Add(15*time.Minute)
 	firstLimit := model.Attempt{Number: 1, Provider: "opencode", Model: first, Code: "RATE_LIMIT", FinishedAt: &now, RetryAfterMS: 7_200_000}
@@ -165,10 +165,10 @@ func TestOpenCodeModelLimitsRemainIndependentAfterRestart(t *testing.T) {
 				t.Fatalf("wrong quota identity or inferred capacity: %+v", q)
 			}
 			if reset, blocked := resets[q.Model]; blocked {
-				if q.Reason != reason || q.HealthScope != "model" || q.ResetAt == nil || !q.ResetAt.Equal(reset) {
+				if q.Reason != reason || q.HealthScope != "model" || q.RetryAt == nil || !q.RetryAt.Equal(reset) {
 					t.Fatalf("wrong quota gate, want %s and %v: %+v", reason, reset, q)
 				}
-			} else if q.ResetAt != nil || q.HealthScope != "" || q.Reason != "" {
+			} else if q.RetryAt != nil || q.HealthScope != "" || q.Reason != "" {
 				t.Fatalf("unaffected model reported a gate: %+v", q)
 			}
 		}
@@ -227,7 +227,7 @@ func TestOpenCodeLegacyTransientReplayUsesOnlyExactModelHistory(t *testing.T) {
 	}
 	defer e.Close()
 	for _, q := range e.Quota("opencode") {
-		if q.ResetAt != nil || q.HealthScope != "" {
+		if q.RetryAt != nil || q.HealthScope != "" {
 			t.Fatalf("legacy aggregate transient circuit survived as a model gate: %+v", q)
 		}
 	}
@@ -285,7 +285,7 @@ func TestOpenCodeTransportCooldownSurvivesRestart(t *testing.T) {
 				}
 				seen++
 				blocked := q.OpenCodeTransport == model.OpenCodeStateless || scope == "model"
-				if (q.ResetAt != nil) != (blocked && (scope == "" || scope == "model")) {
+				if (q.RetryAt != nil) != (blocked && (scope == "" || scope == "model")) {
 					t.Fatalf("wrong transport quota: %+v", q)
 				}
 			}
@@ -347,10 +347,10 @@ func TestHistoricalOpenCodeGateKeepsProvenanceWithoutCopyingJobs(t *testing.T) {
 	defer e.Close()
 	quota := e.Quota("opencode")
 	if q := quotaForModel(t, quota, "opencode/deepseek-v4.1-flash-free"); q.Reason != "RATE_LIMIT" || q.HealthScope != "model" ||
-		q.OpenCodeTransport != model.OpenCodeNativeReadAsk || q.ResetAt == nil || !q.ResetAt.Equal(now.Add(time.Hour)) {
+		q.OpenCodeTransport != model.OpenCodeNativeReadAsk || q.RetryAt == nil || !q.RetryAt.Equal(now.Add(time.Hour)) {
 		t.Fatalf("historical model gate missing: %+v", q)
 	}
-	if q := quotaForModel(t, quota, "opencode/another-free-model"); q.ResetAt != nil {
+	if q := quotaForModel(t, quota, "opencode/another-free-model"); q.RetryAt != nil {
 		t.Fatalf("historical gate blocked another model: %+v", q)
 	}
 }
@@ -413,10 +413,10 @@ func TestOpenCodeCooldownImportRetainsExactAccountAndDeadline(t *testing.T) {
 	for _, q := range rows {
 		if q.Model == modelID && q.OpenCodeAccount == account {
 			found = true
-			if q.Reason != "RATE_LIMIT" || q.HealthScope != "model" || q.ResetAt == nil || !q.ResetAt.Equal(reset) {
+			if q.Reason != "RATE_LIMIT" || q.HealthScope != "model" || q.RetryAt == nil || !q.RetryAt.Equal(reset) {
 				t.Fatalf("import lost the exact saved model reset: %+v", q)
 			}
-		} else if q.ResetAt != nil || q.HealthScope != "" {
+		} else if q.RetryAt != nil || q.HealthScope != "" {
 			t.Fatalf("import widened a legacy gate to another model or account: %+v", q)
 		}
 	}
@@ -542,7 +542,7 @@ func TestOpenCodeAccountsAndProviderAssertedSharedLimits(t *testing.T) {
 				{Provider: "opencode", Model: otherUpstreamID, OpenCodeAccount: firstAccount, Status: "available", Speed: "fast"},
 				{Provider: "fixture-b", Model: modelID, Status: "available", Speed: "fixture", Mode: "fixture"},
 			}
-			job.Task.PreferredModel = modelID
+			job.InitialRoute.Model = modelID
 			limited := model.Attempt{Provider: "opencode", Model: modelID, OpenCodeAccount: firstAccount, Code: "RATE_LIMIT",
 				ProviderRateLimitScope: scope, FinishedAt: &now, RetryAfterMS: 120_000}
 			e.rememberOpenCodeHealth(&limited)
@@ -576,8 +576,8 @@ func TestOpenCodeAccountsAndProviderAssertedSharedLimits(t *testing.T) {
 				blocked, expected := wantRows[key]
 				delete(wantRows, key)
 				if !expected || (q.Model == otherUpstreamID) != (q.OpenCodeProvider == "elsewhere") ||
-					blocked && (q.Reason != "RATE_LIMIT" || q.HealthScope != scope || q.ResetAt == nil || !q.ResetAt.Equal(now.Add(2*time.Minute))) ||
-					!blocked && (q.ResetAt != nil || q.HealthScope != "") {
+					blocked && (q.Reason != "RATE_LIMIT" || q.HealthScope != scope || q.RetryAt == nil || !q.RetryAt.Equal(now.Add(2*time.Minute))) ||
+					!blocked && (q.RetryAt != nil || q.HealthScope != "") {
 					t.Fatalf("wrong account/model/shared quota gate: %+v", q)
 				}
 			}
@@ -594,7 +594,7 @@ func TestOpenCodeAccountsAndProviderAssertedSharedLimits(t *testing.T) {
 			}
 			for _, q := range e.openCodeQuota(reset) {
 				reserved := q.Model == modelID && q.OpenCodeAccount == firstAccount
-				if reserved && (q.Reason != "OPENCODE_MODEL_IN_FLIGHT" || q.HealthScope != "model") || !reserved && q.Reason != "" || q.ResetAt != nil {
+				if reserved && (q.Reason != "OPENCODE_MODEL_IN_FLIGHT" || q.HealthScope != "model") || !reserved && q.Reason != "" || q.RetryAt != nil {
 					t.Fatalf("incorrect quota reservation at reset: %+v", q)
 				}
 			}
@@ -712,8 +712,8 @@ func openCodeFixture(now time.Time) (*Engine, model.Job) {
 			{Provider: "fixture-b", Model: "synthetic", Status: "available", Speed: "fixture", Mode: "fixture"},
 		}},
 	}
-	j := model.Job{RepoID: "demo", DeadlineAt: now.Add(time.Hour), Task: model.Task{
-		Mode: "read_only", DataClass: "synthetic", PreferredProvider: "opencode", PreferredModel: "free-a",
+	j := model.Job{RepoID: "demo", DeadlineAt: now.Add(time.Hour), InitialRoute: &model.InitialRoute{AutoRouted: true, Provider: "opencode", Model: "free-a"}, Task: model.Task{
+		Mode: "read_only", DataClass: "synthetic",
 	}}
 	return e, j
 }
@@ -814,7 +814,9 @@ func TestSharedCapacitySnapshotDistinguishesQuotaStates(t *testing.T) {
 	}{
 		{"fresh", "codex", "EXHAUSTED", func(q *providers.Quota) {}},
 		{"reset", "codex", "STALE", func(q *providers.Quota) { q.ResetAt = &now }},
-		{"old", "codex", "STALE", func(q *providers.Quota) { q.ObservedAt = now.Add(-16 * time.Minute) }},
+		{"old", "codex", "STALE", func(q *providers.Quota) {
+			*q = quotaFixture("codex", providers.BarCodexBurst, "", 300, 0, now.Add(-16*time.Minute))
+		}},
 		{"mismatch", "codex", "UNKNOWN", func(q *providers.Quota) { q.AccountMatch = "MISMATCH" }},
 		{"foreign_cache", "agy", "UNKNOWN", func(q *providers.Quota) {}},
 		{"foreign_provider", "codex", "UNKNOWN", func(q *providers.Quota) { q.Provider = "claude" }},
@@ -873,4 +875,39 @@ func (e *Engine) rememberOpenCodeHealth(a *model.Attempt) {
 	e.openCodeHistory.Apply(a)
 	_ = e.commitOpenCodeCircuit(a, func() error { return nil })
 	e.recordOpenCodeObservation(a)
+}
+
+func TestIdentityFailureInvalidatesCachedQuota(t *testing.T) {
+	now := capacityClock
+	for _, tc := range []struct{ reason, match string }{
+		{"CODEXBAR_BINARY_UNVERIFIED", "UNKNOWN"},
+		{"AGY_BINARY_UNVERIFIED", "UNKNOWN"},
+		{"USAGE_UNAVAILABLE", "MISMATCH"},
+		{"USAGE_UNVERIFIED", "UNKNOWN"},
+	} {
+		t.Run(tc.reason+"_"+tc.match, func(t *testing.T) {
+			e, _ := capacityFixture(now)
+			e.quotas["agy"] = []providers.Quota{quotaFixture("agy", providers.BarAgyGemini, "gemini", 300, 0, now)}
+			q := providers.UnknownQuota("agy")
+			q.Reason, q.AccountMatch = tc.reason, tc.match
+			e.rememberQuota("agy", []providers.Quota{q}, now.Add(time.Second))
+			if got := e.barQuotaLocked(providers.BarAgyGemini, now.Add(time.Second)); got.State != "UNKNOWN" || got.Remaining != nil {
+				t.Fatal("previous worker balance survived loss of identity")
+			}
+		})
+	}
+}
+
+func TestControllerRejectsUnrecognizedAccountWindow(t *testing.T) {
+	now := capacityClock
+	e, j := capacityFixture(now)
+	rows := []providers.Quota{quotaFixture("codex", "tertiary", "", weeklyMinutes, 0, now)}
+	e.quotas["codex"] = rows
+	if _, _ = e.route(&j, now); j.Route[0].ControllerRemaining != nil {
+		t.Fatal("tertiary balance became controller weekly quota")
+	}
+	rows = append(rows, quotaFixture("codex", providers.BarCodexWeekly, "", weeklyMinutes, 84, now))
+	if got := controllerWindow(rows, weeklyMinutes, now); got.Remaining == nil || *got.Remaining != 84 {
+		t.Fatal("model-specific zero displaced known account weekly balance")
+	}
 }

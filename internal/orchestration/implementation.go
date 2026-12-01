@@ -63,14 +63,10 @@ func (e *Engine) runSubagentImplementation(ctx context.Context, dir string, c mo
 		}
 	}()
 
-	runDir := dir
-	if c.Provider == "codex" || c.Provider == "claude" {
-		runDir = w.Dir
-	}
 	if providers.UsesFixtureHarness(c, t) {
 		out, err = e.runHarnessFixture(ctx, dir, w, c, t, snapshot, files, handoffs)
 	} else {
-		out, err = e.reg.Run(ctx, runDir, c, t, files, handoffs)
+		out, err = e.reg.RunInWorkspace(ctx, dir, w.Dir, c, t, files, handoffs, nil)
 	}
 	if err != nil || out.Failure != "" {
 		return out, nil, checks, err
@@ -175,7 +171,7 @@ func (e *Engine) runHarnessFixture(ctx context.Context, dir string, w *execution
 			err = errors.Join(err, execution.ErrCleanup, closeErr)
 		}
 	}()
-	out, err = e.reg.RunWithFixtureHarness(ctx, dir, c, t, files, handoffs, &execution.FixtureHarness{SocketPath: h.SocketPath(), AttemptID: attemptID})
+	out, err = e.reg.RunInWorkspace(ctx, dir, w.Dir, c, t, files, handoffs, &execution.FixtureHarness{SocketPath: h.SocketPath(), AttemptID: attemptID})
 	if err != nil || out.Failure != "" {
 		return out, err
 	}
@@ -220,7 +216,11 @@ func (e *Engine) runTrustedImplementation(ctx context.Context, dir string, c mod
 	}
 	reads := slices.Clone(writePaths)
 	hasTest := false
-	for name := range files {
+	for name, body := range files {
+		// A restored edit can mask base bytes that remain in the private Git seed.
+		if checkpoint != nil && (c.Provider == "codex" || c.Provider == "claude") && model.ContainsPersonalData([]byte(body)) {
+			return out, nil, checks, model.Error("POLICY_DENIED", "trusted-local base snapshot failed content classification")
+		}
 		if !model.ValidTrustedLocalPath(name) {
 			return out, nil, checks, model.Error("POLICY_DENIED", "unsupported trusted-local snapshot path syntax")
 		}

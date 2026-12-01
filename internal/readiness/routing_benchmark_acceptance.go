@@ -10,12 +10,20 @@ import (
 
 	"github.com/faoztas/ahenk-mcp/internal/model"
 	"github.com/faoztas/ahenk-mcp/internal/providers"
+	"github.com/faoztas/ahenk-mcp/internal/store"
 )
 
 // VerifyRoutingBenchmarkAcceptance checks the registered thresholds against the
 // supplied matched observations. The returned report retains B1's evidence
 // scope and claim restrictions, including for a passing simulated suite.
 func VerifyRoutingBenchmarkAcceptance(suite BenchmarkSuite) (BenchmarkReport, error) {
+	return VerifyRoutingBenchmarkAcceptanceWithJobs(suite, nil)
+}
+
+// VerifyRoutingBenchmarkAcceptanceWithJobs checks measured claims against a
+// separate scheduler snapshot from store.ReadEvidence. Suite JSON alone can
+// exercise the pilot thresholds but cannot substantiate a measured input.
+func VerifyRoutingBenchmarkAcceptanceWithJobs(suite BenchmarkSuite, jobs []store.JobEvidence) (BenchmarkReport, error) {
 	report, err := EvaluateRoutingBenchmark(suite)
 	if err != nil {
 		return report, err
@@ -40,6 +48,11 @@ func VerifyRoutingBenchmarkAcceptance(suite BenchmarkSuite) (BenchmarkReport, er
 	}
 	if err := verifyBenchmarkPairing(suite); err != nil {
 		return report, err
+	}
+	if suite.Protocol.Environment.ProviderMode == "live" {
+		if err := verifyMeasuredInputs(suite, jobs); err != nil {
+			return report, err
+		}
 	}
 	ref := report.Profiles[BenchmarkProfileReference]
 	fp := report.Profiles[BenchmarkProfilePricePerformance]
@@ -86,6 +99,125 @@ func verifyBenchmarkPairing(suite BenchmarkSuite) error {
 		}
 	}
 	return nil
+}
+
+func verifyMeasuredInputs(suite BenchmarkSuite, jobs []store.JobEvidence) error {
+	for _, role := range []string{"coding", "code_review", "planning", "reasoning"} {
+		if !slices.Contains(suite.Protocol.SamplePlan.RequiredRoles, role) {
+			return fmt.Errorf("measured benchmark requires pre-registered %s role", role)
+		}
+	}
+	records := make(map[string]store.JobEvidence, len(jobs))
+	for _, j := range jobs {
+		if _, exists := records[j.ID]; exists {
+			return errors.New("duplicate worker job evidence")
+		}
+		records[j.ID] = j
+	}
+	cases := make(map[string]model.WorkerInputDigest)
+	variants := make(map[model.WorkerInputDigest]string)
+	for _, r := range suite.Runs {
+		seen := make(map[string]map[int]bool)
+		for _, a := range r.Attempts {
+			in := a.ObservedInput
+			if benchmarkAttemptDidNotSpawn(r, a) {
+				if j, ok := records[a.JobID]; ok && len(j.Attempts) > 0 && seen[a.JobID] == nil {
+					seen[a.JobID] = make(map[int]bool)
+				}
+				if a.WorkerAttempt != 0 || a.ObservedAGYProfile != nil || in != nil && (a.RouteStatus != "IDEMPOTENT_REPLAY" || !reflect.DeepEqual(in, r.Attempts[0].ObservedInput)) {
+					return fmt.Errorf("unspawned attempt has an independent worker input for %s", r.CaseID)
+				}
+				continue
+			}
+			if in == nil || !sha256HexLower.MatchString(in.ObjectiveSHA256) || !sha256HexLower.MatchString(in.AcceptanceSHA256) || !sha256HexLower.MatchString(in.ContextSHA256) {
+				return fmt.Errorf("missing observed worker input for %s/%s attempt %d", r.CaseID, r.Profile, a.Number)
+			}
+			if a.JobID == "" {
+				return errors.New("missing worker job identity")
+			}
+			if jobs == nil {
+				return errors.New("worker job evidence required for measured benchmark")
+			}
+			job := records[a.JobID]
+			if err := VerifyBenchmarkAttemptInput(job, a); err != nil {
+				return fmt.Errorf("%s/%s attempt %d: %w", r.CaseID, r.Profile, a.Number, err)
+			}
+			if r.Profile != BenchmarkProfileReference && string(job.RoutingProfile) != r.Profile {
+				return errors.New("different worker job routing profile")
+			}
+			if seen[a.JobID] == nil {
+				seen[a.JobID] = make(map[int]bool)
+			}
+			if seen[a.JobID][a.WorkerAttempt] {
+				return errors.New("reused worker attempt")
+			}
+			seen[a.JobID][a.WorkerAttempt] = true
+			if prior, ok := cases[r.CaseID]; ok && prior != *in {
+				return fmt.Errorf("different worker inputs for matched case %s", r.CaseID)
+			}
+			if prior, ok := variants[*in]; ok && prior != r.CaseID {
+				return fmt.Errorf("worker input reused across measured cases %s and %s", prior, r.CaseID)
+			}
+			cases[r.CaseID], variants[*in] = *in, r.CaseID
+		}
+		if len(seen) == 0 {
+			return errors.New("no observed worker input for measured run")
+		}
+		for id, numbers := range seen {
+			if len(numbers) != len(records[id].Attempts) {
+				return errors.New("unaccounted worker attempt in measured job")
+			}
+		}
+	}
+	return nil
+}
+
+// VerifyBenchmarkAttemptInput checks the claimed logical input against the
+// specific invocation captured in the scheduler's independent job record.
+func VerifyBenchmarkAttemptInput(job store.JobEvidence, a BenchmarkAttempt) error {
+	if !model.ValidID(a.JobID) || !job.RunningAudited || job.ID != a.JobID || job.RequestID != a.RequestID ||
+		a.WorkerAttempt < 1 || a.WorkerAttempt > len(job.Attempts) {
+		return errors.New("missing or mismatched worker job/attempt evidence")
+	}
+	actual := job.Attempts[a.WorkerAttempt-1]
+	if actual.Number != a.WorkerAttempt || actual.FinishedAt == nil || actual.Provider != a.Provider || actual.Model != a.Model || actual.ResolvedEffort != a.Effort {
+		return errors.New("different worker invocation")
+	}
+	replyOK := a.ProcessExitCode != nil && *a.ProcessExitCode == 0 && a.ProviderReply.Status == "OK" && a.ProviderReply.ReportedSuccess
+	if a.Verification.IndependentVerified && actual.Code != "" || !replyOK && actual.Code == "" {
+		return errors.New("different worker outcome")
+	}
+	if replyOK && !verifiedWorkerTerminal(actual) {
+		return errors.New("missing worker terminal evidence")
+	}
+	if a.ObservedRoute != nil && (actual.Fingerprint != a.ObservedRoute.Fingerprint || actual.EffectiveScope == nil || *actual.EffectiveScope != a.ObservedRoute.Scope) {
+		return errors.New("different observed worker route")
+	}
+	if a.CostEvidence != nil && a.CostEvidence.VerifiedRoute != nil && !reflect.DeepEqual(a.CostEvidence, actual.Cost) {
+		return errors.New("different worker cost receipt")
+	}
+	if a.ObservedAGYProfile != nil && !reflect.DeepEqual(a.ObservedAGYProfile, actual.ObservedAGYProfile) {
+		return errors.New("different observed worker execution profile")
+	}
+	if actual.ObservedInput == nil || a.ObservedInput == nil || *actual.ObservedInput != *a.ObservedInput {
+		return errors.New("different worker inputs or missing invocation observation")
+	}
+	return nil
+}
+
+func verifiedWorkerTerminal(a model.Attempt) bool {
+	switch a.Provider {
+	case "codex":
+		return a.Codex != nil && a.Codex.TerminalVerified
+	case "claude":
+		return a.Claude != nil && a.Claude.TerminalVerified
+	case "agy":
+		return a.AGY != nil && a.AGY.TerminalVerified
+	case "opencode":
+		return a.OpenCode != nil && a.OpenCode.TerminalVerified
+	default:
+		return false
+	}
 }
 
 func benchmarkAttemptDidNotSpawn(r BenchmarkCaseRun, a BenchmarkAttempt) bool {
@@ -296,21 +428,31 @@ func verifyBenchmarkPrice(suite BenchmarkSuite, price ProfileBenchmarkSummary, d
 }
 
 func verifiedBenchmarkCostProtection(r BenchmarkCaseRun, a BenchmarkAttempt) bool {
-	e, route := a.CostEvidence, a.ObservedRoute
-	if route == nil || e == nil || !knownIdentity(a.Account) || e.Account != a.Account ||
-		route.Account != a.Account || route.Provider != a.Provider || route.Model != a.Model ||
-		!knownIdentity(route.Fingerprint) || (r.CostEvidence != nil && !reflect.DeepEqual(r.CostEvidence, e)) {
+	return (r.CostEvidence == nil || reflect.DeepEqual(r.CostEvidence, a.CostEvidence)) &&
+		verifiedCostProtection(a.ObservedRoute, a.ObservedAGYProfile, a.CostEvidence, a.Provider, a.Model, a.Account)
+}
+
+func verifiedCostProtection(route *model.CostRoute, profile *model.ScopedExecutionProfile, e *model.CostEvidence, provider, modelID, account string) bool {
+	if route == nil || e == nil || !knownIdentity(account) || e.Account != account ||
+		route.Account != account || route.Provider != provider || route.Model != modelID || !sha256HexLower.MatchString(route.Fingerprint) {
 		return false
 	}
 	scope := route.Scope
 	if scope.NativeChild || scope.FollowUp {
 		return false
 	}
-	task := model.Task{Mode: scope.Mode, ExecutionProfile: scope.ExecutionProfile, DataClass: scope.DataClass}
+	task := model.Task{ObjectiveOnlyInput: scope.ObjectiveOnly, Mode: scope.Mode, ExecutionProfile: scope.ExecutionProfile, DataClass: scope.DataClass}
 	worker := model.Capability{Provider: route.Provider, Model: route.Model, Mode: route.Adapter, Fingerprint: route.Fingerprint,
-		AttestedAccount: route.Account, OpenCodeTransport: route.Transport, OpenCodeEndpoint: route.Endpoint, Cost: e}
+		AttestedAccount: route.Account, OpenCodeCatalogSHA256: route.OpenCodeCatalogSHA256, OpenCodeTransport: route.Transport, OpenCodeEndpoint: route.Endpoint, Cost: e}
+	if route.Provider == "agy" {
+		if profile == nil || profile.Route != *route {
+			return false
+		}
+		task.TaskClass = profile.TaskClass
+		worker.Profiles = []model.ExecutionProfile{{Name: profile.Name, Status: profile.Status}}
+	}
 	if route.Provider != "opencode" {
-		return route.Transport == "" && route.Endpoint == "" && providers.VerifiedIncludedRoute(worker, task)
+		return route.Transport == "" && route.Endpoint == "" && route.OpenCodeCatalogSHA256 == "" && providers.VerifiedIncludedRoute(worker, task)
 	}
 	worker.OpenCodeAccount = route.Account
 	return route.Transport != "" && providers.FreeRouteIdentity(worker) && providers.MatchesCostReceipt(worker, task) &&

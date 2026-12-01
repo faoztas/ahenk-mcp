@@ -179,6 +179,23 @@ func (p *routingWebPanel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		p.startSession(w, r)
 		return
+	case "/jobs":
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			break
+		}
+		if !p.authorized(r) {
+			http.Error(w, "Operator session required", http.StatusUnauthorized)
+			return
+		}
+		jobs, err := store.RecentJobDiagnostics(r.Context(), p.cfg, p.repoID, orchestration.HistoricalModelIdentity)
+		if err != nil {
+			http.Error(w, "Could not read repository jobs", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(jobs)
+		return
 	case "/preference":
 		if r.Method != http.MethodGet && r.Method != http.MethodPost {
 			w.Header().Set("Allow", "GET, POST")
@@ -323,6 +340,7 @@ const routingWebHTML = `<!doctype html>
       <button name="profile" value="price">Price</button>
       <button name="reset" value="1">Reset</button>
     </fieldset>
+    <section><h2>Recent jobs</h2><ul id="jobs"></ul><button type="button" id="refresh">Refresh jobs</button></section>
   </form>
   <p id="status" role="status"></p>
 </main>
@@ -336,6 +354,33 @@ const preference = document.getElementById("preference");
 const statusMessage = document.getElementById("status");
 let session = sessionStorage.getItem("ahenk-routing-session");
 let busy = false;
+
+async function loadJobs() {
+  const list = document.getElementById("jobs");
+  list.replaceChildren();
+  const response = await fetch("/jobs", {headers: {Authorization: "Bearer " + session}});
+  if (!response.ok) throw new Error();
+  const jobs = await response.json();
+  for (const job of jobs) {
+    const row = document.createElement("li");
+    const decision = job.first_decision;
+    const fields = [job.job_id, job.status, job.reason_code, job.attempt_count + " attempts"];
+    if (decision?.selected_model) fields.push("Selected " + decision.selected_model);
+    if (decision?.capacity_state) fields.push("Quota at selection " + decision.capacity_state);
+    for (const attempt of job.execution_attempts) {
+      fields.push([attempt.provider, attempt.model, attempt.status, attempt.provider_reason || attempt.reason_code].filter(Boolean).join(" "));
+    }
+    fields.push("Checks " + job.check_summary);
+    if (job.verification?.length) fields.push(job.verification.join(", "));
+    if (job.next_action) fields.push(job.next_action.replaceAll("_", " "));
+    row.textContent = fields.filter(Boolean).join(" · ");
+    list.append(row);
+  }
+  if (!jobs.length) list.textContent = "No recent jobs.";
+}
+document.getElementById("refresh").addEventListener("click", () => {
+  loadJobs().catch(() => { statusMessage.textContent = "Could not read repository jobs."; });
+});
 
 async function loadPreference() {
   const response = await fetch("/preference", {
@@ -359,6 +404,7 @@ async function loadPreference() {
     : "";
   login.hidden = true;
   preference.hidden = false;
+  await loadJobs().catch(() => { statusMessage.textContent = "Could not read repository jobs."; });
 }
 
 login.addEventListener("submit", async (event) => {

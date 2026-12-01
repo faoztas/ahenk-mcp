@@ -99,8 +99,21 @@ func reviewCheckStatus(source model.Job) string {
 	return model.NotRun
 }
 
-// Recheck private acceptance under the scheduler lock. Artifact bytes can
-// change between resolving the review handoff and completing its batch.
+// Re-resolve every review handoff under the scheduler lock before accepting
+// the batch. Artifact bytes may have changed since reviewer dispatch.
+func (e *Engine) batchReviewsBound(parent model.Job) bool {
+	if parent.Task.DataClass == model.PrivateSourceData {
+		return e.privateBatchReviewsBound(parent)
+	}
+	for _, id := range parent.Children {
+		reviewer := e.jobs[id]
+		if reviewer.Task.ExecutionProfile == "review" && e.boundReviewSource(reviewer) == "" {
+			return false
+		}
+	}
+	return true
+}
+
 func (e *Engine) privateBatchReviewsBound(parent model.Job) bool {
 	policy := e.cfg.Repositories[parent.RepoID].PrivateSource
 	approved := make(map[string]bool)
@@ -123,7 +136,7 @@ func (e *Engine) privateBatchReviewsBound(parent model.Job) bool {
 	})
 }
 
-func (e *Engine) boundPrivateReviewSource(reviewer model.Job, policy *model.PrivateSourcePolicy) string {
+func (e *Engine) boundReviewSource(reviewer model.Job) string {
 	if reviewer.Result == nil || reviewer.Result.Review == nil || len(reviewer.Attempts) == 0 {
 		return ""
 	}
@@ -139,11 +152,23 @@ func (e *Engine) boundPrivateReviewSource(reviewer model.Job, policy *model.Priv
 	manifest := handoffs[0].Manifest
 	review := reviewer.Result.Review
 	if review.Verdict != "APPROVED" || review.ArtifactSHA256 != manifest.SHA256 || review.SourceJobID != manifest.SourceJobID ||
-		review.SourceAttempt != manifest.SourceAttempt || review.CheckStatus != "PASSED" || handoffs[0].Review.CheckStatus != "PASSED" {
+		review.SourceAttempt != manifest.SourceAttempt || review.CheckStatus != handoffs[0].Review.CheckStatus {
 		return ""
 	}
 	writer := e.jobs[manifest.SourceJobID]
-	if e.privateWriter == nil || !slices.Contains(writer.Result.Verification, "SYNTHETIC_PRIVATE_WRITE") || strings.TrimSpace(writer.Attempts[len(writer.Attempts)-1].Provider) == "" ||
+	if len(writer.Attempts) == 0 || strings.TrimSpace(writer.Attempts[len(writer.Attempts)-1].Provider) == "" {
+		return ""
+	}
+	return writer.ID
+}
+
+func (e *Engine) boundPrivateReviewSource(reviewer model.Job, policy *model.PrivateSourcePolicy) string {
+	sourceID := e.boundReviewSource(reviewer)
+	if sourceID == "" || reviewer.Result.Review.CheckStatus != "PASSED" {
+		return ""
+	}
+	writer := e.jobs[sourceID]
+	if e.privateWriter == nil || !slices.Contains(writer.Result.Verification, "SYNTHETIC_PRIVATE_WRITE") ||
 		!slices.Contains(writer.Result.Verification, "SOURCE_SCOPE_AND_INDEX_UNCHANGED") {
 		return ""
 	}
@@ -169,5 +194,7 @@ func canRetryReview(j model.Job) bool {
 		return false
 	}
 	a := j.Attempts[0]
-	return a.AGY != nil && a.AGY.TerminalVerified || a.OpenCode != nil && a.OpenCode.TerminalVerified
+	return a.AGY != nil && a.AGY.TerminalVerified || a.OpenCode != nil && a.OpenCode.TerminalVerified ||
+		a.Provider == "codex" && a.Codex != nil && a.Codex.TerminalVerified ||
+		a.Provider == "claude" && a.Claude != nil && a.Claude.TerminalVerified
 }

@@ -4,21 +4,13 @@
 package providers
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"os"
-	"os/exec"
 	"strings"
-	"syscall"
-	"time"
 
 	"github.com/faoztas/ahenk-mcp/internal/model"
 )
-
-const maxClaudeStdoutBytes = 8 << 20
 
 var allowedClaudeEfforts = map[string]bool{
 	"low":    true,
@@ -45,7 +37,7 @@ func BuildClaudeArgs(modelID string, _ string, sandbox SandboxMode) []string {
 
 // BuildClaudeArgsWithEffort constructs the command-line arguments for the Claude CLI subprocess with optional reasoning effort.
 func BuildClaudeArgsWithEffort(modelID, effort string, sandbox SandboxMode) []string {
-	args := []string{"--output-format", "json"}
+	args := []string{"--print", "--output-format", "json"}
 	if modelID != "" {
 		args = append(args, "--model", modelID)
 	}
@@ -69,10 +61,6 @@ func claudeArgs(modelID, mode string) ([]string, error) {
 	return BuildClaudeArgs(modelID, "", sb), nil
 }
 
-func claudeEnv(base []string, tempDir string, currentDepth, maxDepth int) []string {
-	return ChildEnv(base, tempDir, currentDepth, maxDepth)
-}
-
 // RunClaudeCLI executes the Claude CLI in a subprocess with process group isolation and JSON parsing.
 func RunClaudeCLI(ctx context.Context, worktreeDir string, modelID string, prompt string, sandbox SandboxMode, binPath string) (*CLIRunResult, error) {
 	return RunClaudeCLIWithEffort(ctx, worktreeDir, modelID, "", prompt, sandbox, binPath)
@@ -80,156 +68,83 @@ func RunClaudeCLI(ctx context.Context, worktreeDir string, modelID string, promp
 
 // RunClaudeCLIWithEffort executes the Claude CLI in a subprocess with process group isolation, effort propagation, and JSON parsing.
 func RunClaudeCLIWithEffort(ctx context.Context, worktreeDir string, modelID string, effort string, prompt string, sandbox SandboxMode, binPath string) (*CLIRunResult, error) {
+	return runClaudeCLI(ctx, "", worktreeDir, modelID, effort, prompt, sandbox, binPath, workerEnv(worktreeDir, model.Task{}), nil)
+}
+
+func runClaudeCLI(ctx context.Context, attemptDir, worktreeDir, modelID, effort, prompt string, sandbox SandboxMode, binPath string, env []string, onStart func()) (*CLIRunResult, error) {
 	if binPath == "" {
 		binPath = "claude"
 	}
 	args := BuildClaudeArgsWithEffort(modelID, effort, sandbox)
 
-	cmd := exec.Command(binPath, args...)
-	if worktreeDir != "" {
-		cmd.Dir = worktreeDir
-	}
-	currentDepth, maxDepth := DepthFromEnv(os.Environ())
-	cmd.Env = claudeEnv(os.Environ(), worktreeDir, currentDepth, maxDepth)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	if prompt != "" {
-		cmd.Stdin = strings.NewReader(prompt)
-	}
-
-	stdoutPipe, err := cmd.StdoutPipe()
+	capture, err := captureCLI(ctx, attemptDir, worktreeDir, binPath, args, env, prompt, "CLAUDE_LAUNCH_FAILED", onStart)
 	if err != nil {
-		return nil, model.Error("CLAUDE_LAUNCH_FAILED", err.Error())
+		return nil, err
 	}
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
-
-	if err := cmd.Start(); err != nil {
-		return nil, model.Error("CLAUDE_LAUNCH_FAILED", err.Error())
-	}
-
-	pgid, err := syscall.Getpgid(cmd.Process.Pid)
-	if err != nil {
-		pgid = cmd.Process.Pid
-	}
-
-	var stdoutBuf bytes.Buffer
-	var stdoutOverflow bool
-	stdoutDone := make(chan struct{})
-	go func() {
-		defer close(stdoutDone)
-		_, _ = io.Copy(&stdoutBuf, io.LimitReader(stdoutPipe, maxClaudeStdoutBytes+1))
-		if stdoutBuf.Len() > maxClaudeStdoutBytes {
-			stdoutOverflow = true
-			_, _ = io.Copy(io.Discard, stdoutPipe)
-		}
-	}()
-
-	waitDone := make(chan error, 1)
-	go func() {
-		<-stdoutDone
-		waitDone <- cmd.Wait()
-	}()
-
-	select {
-	case <-ctx.Done():
-		if pgid > 1 {
-			_ = syscall.Kill(-pgid, syscall.SIGTERM)
-		}
-		select {
-		case <-waitDone:
-		case <-time.After(3 * time.Second):
-			if pgid > 1 {
-				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	evidence, output, parseErr := parseClaudeResponse(capture.stdout)
+	if capture.exitErr != nil {
+		exitFault := cliFailure(capture.stderr.String(), "EXECUTION_FAILED")
+		var fault *model.Fault
+		if errors.As(parseErr, &fault) {
+			if fault.Code == "RATE_LIMIT" || fault.Code == "AUTH_REQUIRED" {
+				return nil, fault
 			}
-			<-waitDone
-		}
-		return nil, ctx.Err()
-
-	case waitErr := <-waitDone:
-		if stdoutOverflow {
-			return nil, model.Error("INVALID_OUTPUT", "claude stdout exceeded 8 MiB limit")
-		}
-		evidence, parseErr := ParseClaudeJSON(stdoutBuf.Bytes())
-		if parseErr != nil {
-			var fault *model.Fault
-			if waitErr == nil || (errors.As(parseErr, &fault) && (fault.Code == "RATE_LIMIT" || fault.Code == "AUTH_REQUIRED")) {
-				return nil, parseErr
+			if fault.ProviderReason != "" && exitFault.Code == "EXECUTION_FAILED" {
+				fault.Code = "EXECUTION_FAILED"
+				return nil, fault
 			}
-			fallback := ""
-			if errors.As(parseErr, &fault) && evidence.Summary != "" {
-				fallback = evidence.Summary
-			}
-			return nil, classifyClaudeFailure(stderrBuf.String(), fallback, waitErr)
 		}
-
-		if waitErr != nil {
-			return nil, classifyClaudeFailure(stderrBuf.String(), "", waitErr)
-		}
-
-		res := &CLIRunResult{
-			Output:       evidence.Summary,
-			InputTokens:  int(evidence.InputTokens),
-			OutputTokens: int(evidence.OutputTokens),
-			Evidence:     evidence,
-		}
-		return res, nil
+		return nil, exitFault
 	}
-}
-
-func classifyClaudeFailure(stderr, fallback string, waitErr error) error {
-	msg := strings.TrimSpace(stderr)
-	if msg == "" {
-		msg = strings.TrimSpace(fallback)
+	if parseErr != nil {
+		return nil, parseErr
 	}
-	if msg == "" {
-		msg = waitErr.Error()
-	}
-	low := strings.ToLower(msg)
-	if strings.Contains(low, "rate_limit") || strings.Contains(low, "overloaded") || strings.Contains(low, "429") || strings.Contains(low, "529") || strings.Contains(low, "too many") {
-		return model.Error("RATE_LIMIT", msg)
-	}
-	if strings.Contains(low, "authentication") || strings.Contains(low, "credit balance") || strings.Contains(low, "unauthorized") || strings.Contains(low, "invalid_api_key") || strings.Contains(low, "401") {
-		return model.Error("AUTH_REQUIRED", msg)
-	}
-	return model.Error("EXECUTION_FAILED", msg)
+	return &CLIRunResult{Output: output, Evidence: evidence, InputTokens: int(evidence.InputTokens), OutputTokens: int(evidence.OutputTokens)}, nil
 }
 
 // ParseClaudeJSON parses claude JSON output.
 func ParseClaudeJSON(data []byte) (model.CLIRunEvidence, error) {
+	evidence, _, err := parseClaudeResponse(data)
+	return evidence, err
+}
+
+func parseClaudeResponse(data []byte) (model.CLIRunEvidence, string, error) {
 	ev := model.CLIRunEvidence{}
 	text := strings.TrimSpace(string(data))
 	if text == "" {
-		return ev, model.Error("INVALID_OUTPUT", "no json output")
+		return ev, "", model.Error("INVALID_OUTPUT", "no json output")
 	}
 
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(text), &obj); err != nil {
-		lines := strings.Split(text, "\n")
-		for i := len(lines) - 1; i >= 0; i-- {
-			l := strings.TrimSpace(lines[i])
-			if l == "" {
-				continue
-			}
-			if json.Unmarshal([]byte(l), &obj) == nil {
-				break
+		// Preserve older wrappers' plain-text banners, but never discard an
+		// earlier response object or malformed structured record.
+		last := strings.LastIndexByte(text, '\n')
+		if last < 0 {
+			return ev, "", model.Error("INVALID_OUTPUT", "invalid terminal JSON")
+		}
+		for prior := range strings.SplitSeq(text[:last], "\n") {
+			prior = strings.TrimSpace(prior)
+			if strings.HasPrefix(prior, "{") || strings.HasPrefix(prior, "[") {
+				return ev, "", model.Error("INVALID_OUTPUT", "multiple or incomplete Claude CLI records")
 			}
 		}
+		obj = nil
+		if json.Unmarshal([]byte(text[last+1:]), &obj) != nil {
+			return ev, "", model.Error("INVALID_OUTPUT", "invalid terminal JSON")
+		}
+
 	}
 	if obj == nil {
-		return ev, model.Error("INVALID_OUTPUT", "no json output")
+		return ev, "", model.Error("INVALID_OUTPUT", "no json output")
 	}
 
-	if sid, ok := obj["session_id"].(string); ok {
-		ev.SessionSHA256 = sid
+	if sid, ok := obj["session_id"].(string); ok && strings.TrimSpace(sid) != "" {
+		ev.SessionSHA256 = model.Hash([]byte(sid))
 		ev.StartupVerified = true
 	}
 
-	var resultStr string
-	if res, ok := obj["result"].(string); ok {
-		resultStr = res
-		ev.Summary = res
-	}
+	resultStr, _ := obj["result"].(string)
 
 	if usage, ok := obj["usage"].(map[string]any); ok {
 		if v, ok := usage["input_tokens"].(float64); ok {
@@ -240,7 +155,7 @@ func ParseClaudeJSON(data []byte) (model.CLIRunEvidence, error) {
 		}
 	}
 
-	isErr, _ := obj["is_error"].(bool)
+	isErr, validErrorFlag := obj["is_error"].(bool)
 	typ, _ := obj["type"].(string)
 	subtype, _ := obj["subtype"].(string)
 
@@ -252,35 +167,17 @@ func ParseClaudeJSON(data []byte) (model.CLIRunEvidence, error) {
 		errMsg = errStr
 	}
 
-	allLow := strings.ToLower(strings.Join([]string{typ, subtype, errType, errMsg, resultStr}, " "))
-
-	if isErr || typ == "error" || (subtype != "" && subtype != "success") || errType != "" || errMsg != "" {
-		msg := resultStr
-		if msg == "" {
-			msg = errMsg
-		}
-		if msg == "" {
-			msg = subtype
-		}
-		if msg == "" {
-			msg = errType
-		}
-
-		if strings.Contains(allLow, "rate_limit") || strings.Contains(allLow, "overloaded") || strings.Contains(allLow, "429") || strings.Contains(allLow, "529") || strings.Contains(allLow, "too many") {
-			return ev, model.Error("RATE_LIMIT", msg)
-		}
-		if strings.Contains(allLow, "authentication") || strings.Contains(allLow, "credit balance") || strings.Contains(allLow, "unauthorized") || strings.Contains(allLow, "invalid_api_key") || strings.Contains(allLow, "401") {
-			return ev, model.Error("AUTH_REQUIRED", msg)
-		}
-		if msg == "" {
-			return ev, model.Error("INVALID_OUTPUT", "empty result")
-		}
-		return ev, model.Error("INVALID_OUTPUT", msg)
+	if isErr || typ == "error" || (subtype != "" && subtype != "success") || obj["error"] != nil {
+		return ev, "", cliFailure(strings.Join([]string{typ, subtype, errType, errMsg, resultStr}, " "), "INVALID_OUTPUT")
 	}
 
-	if ev.Summary == "" {
-		return ev, model.Error("INVALID_OUTPUT", "empty result")
+	// Older CLI fixtures omit type on an identified success envelope.
+	_, hasType := obj["type"]
+	_, hasErrorFlag := obj["is_error"]
+	validType := typ == "result" || (!hasType && ev.StartupVerified)
+	if !validType || subtype != "success" || (hasErrorFlag && !validErrorFlag) || strings.TrimSpace(resultStr) == "" {
+		return ev, "", model.Error("INVALID_OUTPUT", "Claude CLI did not return a successful result.")
 	}
 	ev.TerminalVerified = true
-	return ev, nil
+	return ev, resultStr, nil
 }

@@ -37,7 +37,8 @@ type PrivateRoute struct {
 	DataHandlingReviewed  bool   `json:"data_handling_reviewed"`
 }
 
-func validSHA256(value string) bool {
+// ValidSHA256 accepts the lowercase hexadecimal digest used in stored route identities.
+func ValidSHA256(value string) bool {
 	b, err := hex.DecodeString(value)
 	return err == nil && len(b) == 32 && strings.ToLower(value) == value
 }
@@ -53,12 +54,12 @@ func (p *PrivateSourcePolicy) validate(c Config, r Repo) error {
 		return fmt.Errorf("invalid private source grant")
 	}
 	for name, hash := range p.Files {
-		if !ValidTrustedLocalPath(name) || !InScope(name, r.AllowedPaths) || !validSHA256(hash) {
+		if !ValidTrustedLocalPath(name) || !InScope(name, r.AllowedPaths) || !ValidSHA256(hash) {
 			return fmt.Errorf("private source grant requires exact file paths and SHA-256 digests")
 		}
 	}
 	for _, brief := range p.Briefs {
-		if !validSHA256(brief) {
+		if !ValidSHA256(brief) {
 			return fmt.Errorf("private source grant requires approved brief SHA-256 digests")
 		}
 	}
@@ -74,10 +75,10 @@ func (p *PrivateSourcePolicy) validate(c Config, r Repo) error {
 	}
 	for _, route := range p.Routes {
 		if !route.DataHandlingReviewed || !slices.Contains(r.Providers, route.Provider) ||
-			!validSHA256(route.Fingerprint) {
+			!ValidSHA256(route.Fingerprint) {
 			return fmt.Errorf("invalid or unreviewed private source route")
 		}
-		if route.ExpectedAccountSHA256 != "" && !validSHA256(route.ExpectedAccountSHA256) {
+		if route.ExpectedAccountSHA256 != "" && !ValidSHA256(route.ExpectedAccountSHA256) {
 			return fmt.Errorf("invalid expected_account_sha256 in private source route")
 		}
 		if route.Provider == "agy" {

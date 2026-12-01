@@ -5,12 +5,12 @@ package providers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -18,6 +18,7 @@ import (
 )
 
 func TestCodexCLIArgs_SandboxModes(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	// 1. Read-only sandbox mode
 	roArgs, err := BuildCodexArgs("gpt-5-sol", "medium", SandboxModeReadOnly, "/tmp/work")
 	if err != nil {
@@ -40,8 +41,8 @@ func TestCodexCLIArgs_SandboxModes(t *testing.T) {
 		t.Fatalf("unexpected error building workspace-write args: %v", err)
 	}
 	rwJoined := strings.Join(rwArgs, " ")
-	if !strings.Contains(rwJoined, "--full-auto") {
-		t.Errorf("workspace-write mode must contain --full-auto: %s", rwJoined)
+	if !strings.Contains(rwJoined, `approval_policy="never"`) || strings.Contains(rwJoined, "--full-auto") {
+		t.Errorf("workspace-write mode must select noninteractive approvals: %s", rwJoined)
 	}
 	if !strings.Contains(rwJoined, "--sandbox workspace-write") {
 		t.Errorf("workspace-write mode must specify '--sandbox workspace-write': %s", rwJoined)
@@ -51,7 +52,104 @@ func TestCodexCLIArgs_SandboxModes(t *testing.T) {
 	}
 }
 
+// Only the configuration subcommands reach the real CLI. The wrapper translates
+// worker argv into "mcp list" so this test cannot start a worker or an MCP server.
+func TestRunCodexCLI_RecursionGuardConfig(t *testing.T) {
+	bin, err := exec.LookPath("codex")
+	if err != nil {
+		t.Skip("offline parser check requires the Codex CLI")
+	}
+	wrapper := filepath.Join(t.TempDir(), "codex-wrapper")
+	script := `#!/bin/sh
+set -eu
+[ "$1" != --fixture-ready ] || exit 0
+[ -f config.toml ] && [ "$AHENK_CHILD_SESSION" = 1 ] || exit 4
+parser() {
+  env -i HOME="$HOME" CODEX_HOME="$HOME" PATH=/usr/bin:/bin "$TEST_CODEX" "$@"
+}
+if [ "$1" != exec ]; then
+  case " $* " in
+    *" mcp get ahenk "*) parser "$@"; exit $? ;;
+    *) exit 2 ;;
+  esac
+fi
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -c ]; then
+    case "$2" in mcp_servers.*) guard=$2 ;; esac
+  fi
+  shift
+done
+parser -c "$guard" mcp list --json > servers.json
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+echo '{"type":"turn.completed"}'
+`
+	if err := os.WriteFile(wrapper, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	readyCLIFixture(t, wrapper)
+	for name, entry := range map[string]string{
+		"absent": "",
+		"stdio":  "[mcp_servers.ahenk]\ncommand = 'ahenk-stdio'\n",
+		"http":   "[mcp_servers.ahenk]\nurl = 'http://127.0.0.1:1/mcp'\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("HOME", dir)
+			t.Setenv("TEST_CODEX", bin)
+			config := "[mcp_servers.sibling]\ncommand = 'sibling-stdio'\n" + entry
+			if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := RunCodexCLI(t.Context(), dir, "", "low", "", SandboxModeReadOnly, wrapper); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "servers.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var servers []struct {
+				Name      string
+				Enabled   *bool
+				Transport struct{ Command, URL string }
+			}
+			if err := json.Unmarshal(data, &servers); err != nil {
+				t.Fatal(err)
+			}
+			seen := make(map[string]bool)
+			for _, server := range servers {
+				if server.Enabled == nil {
+					t.Fatalf("missing enabled flag for %q", server.Name)
+				}
+				seen[server.Name] = *server.Enabled
+				if server.Name == "ahenk" {
+					switch name {
+					case "stdio":
+						if server.Transport.Command != "ahenk-stdio" {
+							t.Fatal("stdio command changed")
+						}
+					case "http":
+						if server.Transport.URL != "http://127.0.0.1:1/mcp" {
+							t.Fatal("HTTP endpoint changed")
+						}
+					case "absent":
+						if server.Transport.Command != "/usr/bin/false" {
+							t.Fatal("missing disabled placeholder")
+						}
+					}
+				}
+				if server.Name == "sibling" && server.Transport.Command != "sibling-stdio" {
+					t.Fatalf("sibling transport changed: %s", data)
+				}
+			}
+			if enabled, ok := seen["ahenk"]; !ok || enabled || !seen["sibling"] || len(servers) != 2 {
+				t.Fatalf("unexpected effective MCP config: %s", data)
+			}
+		})
+	}
+}
+
 func TestCodexCLIArgs_EffortValidation(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	testCases := []struct {
 		name     string
 		input    string
@@ -96,9 +194,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"Refactorin
 echo '{"type":"turn.completed","usage":{"input_tokens":150,"output_tokens":42}}'
 exit 0
 `
-	if err := os.WriteFile(mockBin, []byte(script), 0755); err != nil {
-		t.Fatalf("failed to write mock binary: %v", err)
-	}
+	writeCodexWorkerFixture(t, mockBin, script)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -117,8 +213,8 @@ exit 0
 	if res.InputTokens != 150 || res.OutputTokens != 42 {
 		t.Errorf("unexpected tokens: %d in / %d out (expected 150/42)", res.InputTokens, res.OutputTokens)
 	}
-	if res.Evidence.SessionSHA256 != "sess-codex-123" {
-		t.Errorf("expected session sess-codex-123, got %s", res.Evidence.SessionSHA256)
+	if res.Evidence.SessionSHA256 != model.Hash([]byte("sess-codex-123")) {
+		t.Error("worker evidence must contain the session digest")
 	}
 	if !res.Evidence.StartupVerified {
 		t.Error("expected StartupVerified to be true")
@@ -139,9 +235,7 @@ echo '{"type":"thread.started","thread_id":"sess-codex-429"}'
 echo '{"type":"turn.failed","error":{"message":"usage_limit_reached (429): rate limit exceeded"}}'
 exit 1
 `
-	if err := os.WriteFile(mockBin, []byte(script), 0755); err != nil {
-		t.Fatalf("failed to write mock binary: %v", err)
-	}
+	writeCodexWorkerFixture(t, mockBin, script)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -166,7 +260,8 @@ func TestRunCodexCLI_ProcessGroupTermination_NoOrphans(t *testing.T) {
 
 	// Script spawns a background grandchild sleep and records its PID
 	script := `#!/bin/sh
-trap 'exit 0' TERM
+[ "$1" = exec ] || exit 0
+trap 'wait; exit 0' TERM
 sleep 60 &
 echo $! > "` + childPidFile + `"
 echo '{"type":"thread.started","thread_id":"sess-codex-slow"}'
@@ -174,39 +269,12 @@ while true; do
   sleep 0.05
 done
 `
-	if err := os.WriteFile(mockBin, []byte(script), 0755); err != nil {
-		t.Fatalf("failed to write mock binary: %v", err)
-	}
+	writeCodexWorkerFixture(t, mockBin, script)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-
-	start := time.Now()
-	_, err := RunCodexCLI(ctx, tempDir, "gpt-5-sol", "low", "Timeout task", SandboxModeWorkspaceWrite, mockBin)
-	elapsed := time.Since(start)
-
-	if err == nil {
-		t.Fatal("expected timeout error, got nil")
-	}
-	if elapsed > 4*time.Second {
-		t.Errorf("cleanup took too long: %v (expected <= 4s)", elapsed)
-	}
-
-	// Verify child process was killed and no orphan remains
-	pidBytes, readErr := os.ReadFile(childPidFile)
-	if readErr == nil {
-		childPidStr := strings.TrimSpace(string(pidBytes))
-		if childPid, parseErr := strconv.Atoi(childPidStr); parseErr == nil && childPid > 0 {
-			// Give OS a moment to reap
-			time.Sleep(100 * time.Millisecond)
-			killErr := syscall.Kill(childPid, 0)
-			if killErr == nil {
-				// Clean up manually if test failed to avoid leaving rogue sleep
-				_ = syscall.Kill(childPid, syscall.SIGKILL)
-				t.Fatalf("orphan child process %d is still alive", childPid)
-			}
-		}
-	}
+	cancelStartedCLI(t, childPidFile, func(ctx context.Context) error {
+		_, err := RunCodexCLI(ctx, tempDir, "gpt-5-sol", "low", "Timeout task", SandboxModeWorkspaceWrite, mockBin)
+		return err
+	})
 }
 
 func TestRunCodexCLI_SandboxFlagInvocation(t *testing.T) {
@@ -215,6 +283,7 @@ func TestRunCodexCLI_SandboxFlagInvocation(t *testing.T) {
 	mockBin := filepath.Join(tempDir, "mock_codex_args")
 
 	script := `#!/bin/sh
+if [ "$1" != exec ]; then exit "${MOCK_PROBE_STATUS:-0}"; fi
 echo "$@" > "` + logFile + `"
 echo '{"type":"thread.started","thread_id":"sess-1"}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
@@ -228,8 +297,10 @@ exit 0
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	// 1. Run with SandboxModeReadOnly
+	// This first normal invocation intentionally uses the fresh, cold executable.
+	start := time.Now()
 	_, err := RunCodexCLI(ctx, tempDir, "gpt-5-sol", "low", "Inspect", SandboxModeReadOnly, mockBin)
+	t.Logf("cold mock probe and read-only worker took %v", time.Since(start))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -238,6 +309,9 @@ exit 0
 		t.Fatalf("failed to read log: %v", err)
 	}
 	roArgs := string(logged)
+	if !strings.Contains(roArgs, "-c mcp_servers.ahenk.enabled=false") {
+		t.Errorf("configured Ahenk guard missing: %s", roArgs)
+	}
 	if !strings.Contains(roArgs, "--sandbox read-only") {
 		t.Errorf("expected '--sandbox read-only' in args: %s", roArgs)
 	}
@@ -246,6 +320,7 @@ exit 0
 	}
 
 	// 2. Run with SandboxModeWorkspaceWrite
+	t.Setenv("MOCK_PROBE_STATUS", "1")
 	_, err = RunCodexCLI(ctx, tempDir, "gpt-5-sol", "low", "Edit", SandboxModeWorkspaceWrite, mockBin)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -255,11 +330,14 @@ exit 0
 		t.Fatalf("failed to read log: %v", err)
 	}
 	rwArgs := string(logged)
+	if !strings.Contains(rwArgs, `-c mcp_servers.ahenk={enabled=false,command="/usr/bin/false"}`) {
+		t.Errorf("absent Ahenk guard missing: %s", rwArgs)
+	}
 	if !strings.Contains(rwArgs, "--sandbox workspace-write") {
 		t.Errorf("expected '--sandbox workspace-write' in args: %s", rwArgs)
 	}
-	if !strings.Contains(rwArgs, "--full-auto") {
-		t.Errorf("expected '--full-auto' in args: %s", rwArgs)
+	if !strings.Contains(rwArgs, `approval_policy="never"`) || strings.Contains(rwArgs, "--full-auto") {
+		t.Errorf("expected noninteractive approvals in args: %s", rwArgs)
 	}
 }
 
@@ -271,9 +349,7 @@ echo '{"type":"thread.started","thread_id":"sess-codex-529"}'
 echo '{"type":"turn.failed","error":{"message":"server is overloaded (HTTP 529): please retry later"}}'
 exit 1
 `
-	if err := os.WriteFile(mockBin, []byte(script), 0755); err != nil {
-		t.Fatalf("failed to write mock binary: %v", err)
-	}
+	writeCodexWorkerFixture(t, mockBin, script)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -298,9 +374,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"partial me
 echo "fatal runtime error" >&2
 exit 1
 `
-	if err := os.WriteFile(mockBin, []byte(script), 0755); err != nil {
-		t.Fatalf("failed to write mock binary: %v", err)
-	}
+	writeCodexWorkerFixture(t, mockBin, script)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -322,9 +396,7 @@ func TestRunCodexCLI_EmptyStdoutExitZeroReturnsInvalidOutput(t *testing.T) {
 	script := `#!/bin/sh
 exit 0
 `
-	if err := os.WriteFile(mockBin, []byte(script), 0755); err != nil {
-		t.Fatalf("failed to write mock binary: %v", err)
-	}
+	writeCodexWorkerFixture(t, mockBin, script)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -372,9 +444,7 @@ func TestRunCodexCLI_StreamErrorPriorityPreserved(t *testing.T) {
 				"echo '" + tc.firstErr + "'\n" +
 				`echo '{"type":"turn.failed","error":{"message":"generic turn failure"}}'` + "\n" +
 				"exit 1\n"
-			if err := os.WriteFile(mockBin, []byte(script), 0755); err != nil {
-				t.Fatalf("failed to write mock binary: %v", err)
-			}
+			writeCodexWorkerFixture(t, mockBin, script)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
@@ -407,9 +477,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
 echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 exit 0
 `
-	if err := os.WriteFile(mockBin, []byte(script), 0755); err != nil {
-		t.Fatalf("failed to write mock binary: %v", err)
-	}
+	writeCodexWorkerFixture(t, mockBin, script)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -438,9 +506,7 @@ dd if=/dev/zero bs=65536 count=17 2>/dev/null | tr '\0' 'x'
 printf '\n'
 exit 0
 `
-	if err := os.WriteFile(mockBin, []byte(script), 0755); err != nil {
-		t.Fatalf("failed to write mock binary: %v", err)
-	}
+	writeCodexWorkerFixture(t, mockBin, script)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

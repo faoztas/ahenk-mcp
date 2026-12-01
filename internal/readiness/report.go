@@ -187,7 +187,7 @@ func openCodeBatchCapability(parent store.JobEvidence, jobs map[string]store.Job
 		}
 		a := j.Attempts[0]
 		for _, c := range reg.Candidates {
-			if a.Provider == "opencode" && c.Fingerprint == a.Fingerprint &&
+			if a.Provider == "opencode" && c.OpenCodeCatalogSHA256 == a.OpenCodeCatalogSHA256 && c.Fingerprint == a.Fingerprint &&
 				orchestration.OpenCodeGateApplies("model", a.Model, a.OpenCodeAccount, a.OpenCodeTransport, c) {
 				return c
 			}
@@ -647,7 +647,7 @@ func liveAttempt(j store.JobEvidence, a model.Attempt, c model.Capability) bool 
 			agyCost(a.Cost) && agyCost(e.Cost) && agyCost(j.Result.Cost)
 	case "opencode":
 		transport := model.OpenCodeTransportID(a.OpenCodeTransport)
-		return providers.OpenCodeIdentityMatches(a.Model, a.Fingerprint) && j.Task.Mode == "read_only" &&
+		return a.OpenCodeCatalogSHA256 == c.OpenCodeCatalogSHA256 && (c.OpenCodeCatalogSHA256 == "" || a.OpenCodeEndpoint == c.OpenCodeEndpoint && orchestration.OpenCodeVerifiedSuccess(a)) && providers.OpenCodeIdentityMatches(a.Model, a.Fingerprint) && j.Task.Mode == "read_only" &&
 			transport == model.OpenCodeTransportID(c.OpenCodeTransport) &&
 			(transport == model.OpenCodeStateless && a.OpenCode == nil || openCodeRunVerified(a)) &&
 			model.OpenCodeAccountID(a.OpenCodeAccount) == model.OpenCodeAnonymous &&

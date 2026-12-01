@@ -178,6 +178,14 @@ func probeAGYEntry(provider model.ProviderConfig) (providers.AGYProbe, error) {
 	return providers.ProbeAGY(ctx, provider, dir)
 }
 
+func ipcScope(cfg model.Config, binaryHash string) (string, error) {
+	data, err := json.Marshal([]any{"ahenk-ipc-1", binaryHash, cfg, cfg.ModelAudit})
+	if err != nil {
+		return "", errors.New("cannot serialize scheduler configuration")
+	}
+	return model.Hash(data), nil
+}
+
 func serve(path string) error {
 	cfg, err := model.LoadConfig(path)
 	if err != nil {
@@ -186,9 +194,22 @@ func serve(path string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer cancel()
 
+	binaryHash := execution.SelfBinarySHA256()
+	if binaryHash == "" {
+		return errors.New("could not identify the server executable")
+	}
+	// ModelAudit is loaded from a separate file and omitted from the Config JSON representation.
+	scope, err := ipcScope(cfg, binaryHash)
+	if err != nil {
+		return err
+	}
 	db, err := store.Open(cfg.StateDir)
 	if errors.Is(err, store.ErrBusy) {
-		return ipc.RunProxy(ctx, cfg.StateDir, os.Stdin, os.Stdout)
+		err := ipc.RunScopedProxy(ctx, cfg.StateDir, os.Stdin, os.Stdout, scope)
+		if errors.Is(err, ipc.ErrOwnerUnavailable) && ctx.Err() == nil {
+			return runServer(ctx, mcpserver.New(nil, cfg, providers.Registry{}))
+		}
+		return err
 	}
 	if err != nil {
 		return err
@@ -202,7 +223,7 @@ func serve(path string) error {
 	defer engine.Close()
 	server := mcpserver.New(engine, cfg, reg)
 
-	daemon, err := ipc.StartDaemon(ctx, cfg.StateDir, server)
+	daemon, err := ipc.StartScopedDaemon(ctx, cfg.StateDir, server, scope)
 	if err != nil {
 		return err
 	}

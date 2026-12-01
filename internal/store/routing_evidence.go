@@ -6,6 +6,7 @@ package store
 import (
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,12 +16,16 @@ import (
 // RoutingEvidence projects the persisted admission decision and execution records
 // from a job that the caller has already authorized.
 type RoutingEvidence struct {
-	RoutingProfile             model.RoutingProfile
-	RoutingProfileSource       string
-	FirstDecision              *FirstRoutingDecision
-	ExecutionAttempts          []RoutingExecutionAttempt
-	ExecutionAttemptsTruncated bool
-	ReasonCode                 string
+	Verification               []string                  `json:"verification,omitempty"`
+	RoutingProfile             model.RoutingProfile      `json:"routing_profile,omitempty"`
+	RoutingProfileSource       string                    `json:"routing_profile_source"`
+	FirstDecision              *FirstRoutingDecision     `json:"first_decision,omitempty"`
+	ExecutionAttempts          []RoutingExecutionAttempt `json:"execution_attempts"`
+	ExecutionAttemptsTruncated bool                      `json:"execution_attempts_truncated,omitempty"`
+	ReasonCode                 string                    `json:"reason_code,omitempty"`
+	ExecutionState             string                    `json:"execution_state"`
+	CheckSummary               string                    `json:"check_summary"`
+	NextAction                 string                    `json:"next_action,omitempty"`
 }
 
 type FirstRoutingDecision struct {
@@ -36,16 +41,20 @@ type FirstRoutingDecision struct {
 }
 
 type RoutingExecutionAttempt struct {
-	Number       int    `json:"number,omitempty"`
-	Provider     string `json:"provider,omitempty"`
-	Model        string `json:"model,omitempty"`
-	TargetEffort string `json:"target_effort,omitempty"`
-	Status       string `json:"status"`
-	ReasonCode   string `json:"reason_code,omitempty"`
-	HTTPStatus   int    `json:"http_status,omitempty"`
+	OpenCodeCatalogSHA256 string `json:"opencode_catalog_sha256,omitempty"`
+	Number                int    `json:"number,omitempty"`
+	Provider              string `json:"provider,omitempty"`
+	Model                 string `json:"model,omitempty"`
+	TargetEffort          string `json:"target_effort,omitempty"`
+	Status                string `json:"status"`
+	ReasonCode            string `json:"reason_code,omitempty"`
+	ProviderReason        string `json:"provider_reason,omitempty"`
+	FailureStage          string `json:"failure_stage,omitempty"`
+	HTTPStatus            int    `json:"http_status,omitempty"`
 }
 
-const routingExecutionAttemptLimit = 32
+// RoutingAttemptLimit bounds both execution and legacy dispatch histories on operator surfaces.
+const RoutingAttemptLimit = 32
 
 // ModelIdentity verifies an exact provider/model pair against trusted registry
 // data. An empty provider asks for an exact catalog model name when the
@@ -55,10 +64,12 @@ type ModelIdentity func(provider, model string) bool
 // ProjectRoutingEvidence uses the most recent attempts in the job snapshot.
 // Legacy dispatch rows can exist before execution and have job-level terminal status.
 func ProjectRoutingEvidence(job model.Job, known ModelIdentity) RoutingEvidence {
-	start := max(0, len(job.Attempts)-routingExecutionAttemptLimit)
+	start := max(0, len(job.Attempts)-RoutingAttemptLimit)
 	attempts := job.Attempts[start:]
 	out := RoutingEvidence{
 		RoutingProfileSource:       "legacy",
+		ExecutionState:             "no_attempt",
+		CheckSummary:               "NOT_RECORDED",
 		ExecutionAttempts:          make([]RoutingExecutionAttempt, 0, len(attempts)),
 		ExecutionAttemptsTruncated: start > 0,
 		ReasonCode:                 routingReason(job.Reason),
@@ -105,6 +116,15 @@ func ProjectRoutingEvidence(job model.Job, known ModelIdentity) RoutingEvidence 
 			Model:        known.modelIdentifier(a.Provider, a.Model),
 			TargetEffort: routingEffort(a.ResolvedEffort), Status: "UNKNOWN", ReasonCode: routingReason(a.Code),
 		}
+		if a.Provider == "opencode" && model.ValidSHA256(a.OpenCodeCatalogSHA256) {
+			attempt.OpenCodeCatalogSHA256 = a.OpenCodeCatalogSHA256
+		}
+		if isDiagnosticCLI(a.Provider) && a.Code == "EXECUTION_FAILED" {
+			attempt.ProviderReason = cliProviderReason(a.ProviderReason)
+			if attempt.ProviderReason != "" {
+				attempt.FailureStage = "cli_startup"
+			}
+		}
 		if a.HTTPStatus >= 100 && a.HTTPStatus <= 599 {
 			attempt.HTTPStatus = a.HTTPStatus
 		}
@@ -121,6 +141,53 @@ func ProjectRoutingEvidence(job model.Job, known ModelIdentity) RoutingEvidence 
 			attempt.Status = "UNFINISHED"
 		}
 		out.ExecutionAttempts = append(out.ExecutionAttempts, attempt)
+	}
+	var checks []model.CheckEvidence
+	if n := len(attempts); n > 0 {
+		last := out.ExecutionAttempts[n-1]
+		checks = attempts[n-1].Checks
+		out.ExecutionState = "attempt_recorded"
+		switch last.Status {
+		case "UNFINISHED":
+			out.ExecutionState = "unfinished_attempt"
+		case "FAILED", "SUCCESS":
+			out.ExecutionState = "finished_attempt"
+		}
+		if job.Status == model.Failed {
+			switch last.ProviderReason {
+			case "cli_invalid_config":
+				out.NextAction = "check_worker_cli_configuration"
+			case "cli_invalid_arguments":
+				out.NextAction = "check_worker_cli_arguments"
+			}
+		}
+	}
+	if job.Result != nil {
+		if len(job.Result.Checks) > 0 {
+			checks = job.Result.Checks
+		}
+		for _, marker := range job.Result.Verification {
+			switch marker {
+			case "OBJECTIVE_ONLY", "SCOPED_CONTEXT", "PROCESS_EXIT", "FIXTURE_OUTPUT", "ZERO_PRICE_CATALOG", "TOOL_FREE_TEXT",
+				"AGY_PROFILE_VERIFIED", "DOCUMENTED_COST_PROTECTION", "NATIVE_CHILD_TERMINAL",
+				"NATIVE_SESSION_CONTINUATION", "PRIVATE_GRANT_BOUND", "DETERMINISTIC_ROLE_CALIBRATION",
+				"ARTIFACT_BOUND_REVIEW", "PRIVATE_WORKTREE", "SOURCE_SCOPE_AND_INDEX_UNCHANGED",
+				"TRUSTED_LOCAL_NATIVE_EDIT", "DETERMINISTIC_CHECK_PASSED", "CHECKPOINT_PREIMAGES_AND_ARTIFACT_VERIFIED",
+				"SYNTHETIC_PRIVATE_WRITE", "DETERMINISTIC_CHECK_NOT_RUN", "PATCH_SCOPE", "PATCH_APPLIES_TO_SNAPSHOT", "BOUNDED_DAG_COMPLETED":
+				if !slices.Contains(out.Verification, marker) {
+					out.Verification = append(out.Verification, marker)
+				}
+			}
+		}
+	}
+	if len(checks) > 0 {
+		out.CheckSummary = "PASSED"
+		for _, c := range checks {
+			if c.Status != "PASSED" || c.ExitStatus != 0 {
+				out.CheckSummary = "FAILED"
+				break
+			}
+		}
 	}
 	return out
 }
@@ -198,6 +265,22 @@ func routeIdentifier(value string, verified bool) string {
 	return value
 }
 
+func isDiagnosticCLI(provider string) bool {
+	switch provider {
+	case "codex", "codex-cli", "claude", "claude-cli":
+		return true
+	}
+	return false
+}
+
+func cliProviderReason(reason string) string {
+	switch reason {
+	case "cli_invalid_config", "cli_invalid_arguments":
+		return reason
+	}
+	return ""
+}
+
 func routingEffort(value string) string {
 	switch value {
 	case "low", "medium", "high", "xhigh", "max":
@@ -221,6 +304,10 @@ func routingReason(value string) string {
 		"DETERMINISTIC_CHECK_NOT_CONFIGURED", "DETERMINISTIC_CHECK_FAILED", "DEPENDENCY_FAILED", "CHECKPOINT_AVAILABLE",
 		"AGY_INIT_MISMATCH", "AGY_INIT_INVALID", "AGY_TOOL_SCOPE_UNVERIFIED", "AGY_PROFILE_UNVERIFIED",
 		"HANDOFF_PROVIDER_POLICY", "WRITER_ISOLATION_UNVERIFIED", "TRUSTED_LOCAL_PROVIDER_UNAVAILABLE",
+		"OPENCODE_CATALOG_UNVERIFIED", "OPENCODE_CATALOG_EMPTY", "OPENCODE_TASK_POLICY", "OPENCODE_PINNED_ROUTE_REQUIRED", "OPENCODE_ROUTE_UNVERIFIED",
+		"AUDIT_ROLE_OR_FRESHNESS_GATE", "CIRCUIT_BREAKER_OPEN", "DEADLINE_BUDGET", "ALREADY_ATTEMPTED", "DISTINCT_PROVIDER_REQUIRED",
+		"CHECKPOINT_DISTINCT_PROVIDER_REQUIRED", "NATIVE_CHILD_PROVIDER_UNAVAILABLE", "SESSION_PROVIDER_UNAVAILABLE",
+		"SYNTHETIC_READ_ONLY_PILOT", "OFFLINE_PROVIDER_REQUIRED", "FIXTURE_REQUIRES_SYNTHETIC_DATA", "FIXTURE_ROUTE_REQUIRES_EXPLICIT_OFFLINE_POLICY",
 		"OPENCODE_MODEL_IN_FLIGHT", "OPENCODE_RECHECK_DEFERRED", "OPENCODE_RECHECK_ROUTE_REQUIRED",
 		"ROLE_CALIBRATION_FAILED", "ROLE_CALIBRATION_ROUTE_REQUIRED", "M1_ROUTE_NOT_VERIFIED", "ACCOUNT_ATTESTATION_REQUIRED", "ACCOUNT_MISMATCH",
 		"OWNER_CONSENT_REQUIRED", "GRANT_EXPIRED", "DATA_HANDLING_UNREVIEWED", "ENGINE_UNAVAILABLE", "REPO_NOT_REGISTERED",

@@ -219,7 +219,7 @@ func (e *Engine) healthPercentLocked(bar string, now time.Time) float64 {
 		if hasGate {
 			available := 0
 			total := 0
-			for _, c := range e.reg.Candidates {
+			for _, c := range e.candidatesLocked() {
 				if c.Provider == "opencode" && c.Mode != "fixture" {
 					total++
 					routeID := openCodeRoute(c.Model, c.OpenCodeAccount, c.OpenCodeTransport, c.OpenCodeEndpoint)
@@ -275,13 +275,14 @@ func (e *Engine) openCodeQuota(now time.Time) []providers.Quota {
 			gate = asserted
 		}
 		if e.openCodeGateCurrent(gate, now) {
-			q.Reason, q.HealthScope, q.ResetAt = gate.code, "model", &gate.until
+			q.Reason, q.HealthScope, q.RetryAt = gate.code, "model", &gate.until
+			q.ResetAt, q.ObservedAt, q.RetrySource = gate.resetAt, gate.observed, gate.source
 		} else if e.openCodeInFlight(id) {
 			q.Reason, q.HealthScope = "OPENCODE_MODEL_IN_FLIGHT", "model"
 		}
 		rows = append(rows, q)
 	}
-	for _, c := range e.reg.Candidates {
+	for _, c := range e.candidatesLocked() {
 		if c.Provider == "opencode" && c.Mode != "fixture" {
 			addModel(openCodeRoute(c.Model, c.OpenCodeAccount, c.OpenCodeTransport, c.OpenCodeEndpoint))
 		}
@@ -298,13 +299,11 @@ func (e *Engine) openCodeQuota(now time.Time) []providers.Quota {
 		}
 		q := providers.UnknownQuota("opencode")
 		q.Bucket = providers.BarOpenCodeFree
-		q.WindowMinutes = 996
+		// A provider cooldown establishes a retry deadline, not a measured window.
+		q.RetryAt = &gate.until
 		q.OpenCodeAccount, q.OpenCodeProvider = key.account, key.upstream
-		q.Reason, q.HealthScope, q.ResetAt = gate.code, key.scope, &gate.until
-		rem := 0.0
-		q.Remaining = &rem
-		q.State = "EXHAUSTED"
-		q.ObservedAt = now
+		q.Reason, q.HealthScope, q.ResetAt = gate.code, key.scope, gate.resetAt
+		q.ObservedAt, q.RetrySource = gate.observed, gate.source
 		rows = append(rows, q)
 	}
 	slices.SortFunc(rows, func(a, b providers.Quota) int {

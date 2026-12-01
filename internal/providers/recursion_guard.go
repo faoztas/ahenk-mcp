@@ -4,6 +4,8 @@
 package providers
 
 import (
+	"math"
+	"os"
 	"strconv"
 	"strings"
 
@@ -109,13 +111,37 @@ func EffectiveMaxDepth(env []string, requestedMaxDepth int) int {
 	return effective
 }
 
+// WorkerDepthFromEnv advances the recursion depth from the admitting session.
+func WorkerDepthFromEnv(env []string) int {
+	current, _ := DepthFromEnv(env)
+	return nextWorkerDepth(current)
+}
+
+func nextWorkerDepth(current int) int {
+	return min(max(0, current), math.MaxInt-1) + 1
+}
+
 // ChildEnv builds the environment for a child CLI process, injecting recursion
 // markers and stripping secret-bearing variables.
 func ChildEnv(base []string, tempDir string, currentDepth, maxDepth int) []string {
-	maxDepth = EffectiveMaxDepth(base, maxDepth)
-	if currentDepth < 0 {
-		currentDepth = 0
+	return childEnv(base, tempDir, nextWorkerDepth(currentDepth), EffectiveMaxDepth(base, maxDepth))
+}
+
+// Scheduled tasks carry the admitting client's depth. Only direct calls and
+// pre-admission-format jobs use the process's own session as their parent.
+func workerEnv(work string, task model.Task) []string {
+	base := os.Environ()
+	if task.WorkerDepth > 0 {
+		return childEnv(base, work, task.WorkerDepth, max(1, task.MaxDepth))
 	}
+	current, limit := DepthFromEnv(base)
+	if task.MaxDepth > 0 {
+		limit = task.MaxDepth // ChildEnv applies any positive limit from base.
+	}
+	return ChildEnv(base, work, current, limit)
+}
+
+func childEnv(base []string, tempDir string, workerDepth, maxDepth int) []string {
 	out := make([]string, 0, len(base)+8)
 	for _, e := range base {
 		k, _, ok := strings.Cut(e, "=")
@@ -136,11 +162,11 @@ func ChildEnv(base []string, tempDir string, currentDepth, maxDepth int) []strin
 	}
 	out = append(out,
 		"AHENK_CHILD_SESSION=1",
-		"AHENK_CHILD_DEPTH="+strconv.Itoa(currentDepth+1),
+		"AHENK_CHILD_DEPTH="+strconv.Itoa(workerDepth),
 		"AHENK_MAX_DEPTH="+strconv.Itoa(maxDepth),
 	)
 	if tempDir != "" {
-		out = append(out, "BROWSER="+tempDir+"/open")
+		out = append(out, "BROWSER=/usr/bin/false")
 	}
 	return out
 }

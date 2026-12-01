@@ -28,35 +28,39 @@ import (
 )
 
 type Engine struct {
-	privateWriter    privateWriteExecutor
-	cfg              model.Config
-	db               *store.Store
-	reg              providers.Registry
-	ctx              context.Context
-	stop             context.CancelFunc
-	wg               sync.WaitGroup
-	mu               sync.Mutex
-	jobCond          *sync.Cond
-	jobs             map[string]model.Job
-	active           map[string]context.CancelFunc
-	orphaned         map[string]string
-	cooldown         map[string]time.Time
-	transient        map[string][]time.Time
-	openCodeHealth   map[openCodeHealthKey]openCodeHealth
-	openCodeSuccess  map[openCodeIdentity]time.Time
-	openCodeSequence uint64
-	openCodeHistory  OpenCodeHealthHistory
-	quotas           map[string][]providers.Quota
-	quotaRefreshedAt time.Time
-	quotaRefreshing  atomic.Bool
-	readQuotas       func()
-	agyHistory       []providers.Quota
-	cb               *CircuitBreaker
-	closed           bool
-	fatal            error
-	snapshots        string
-	artifacts        string
-	scratch          string
+	currentCandidates []model.Capability
+	refreshIssued     atomic.Uint64
+	refreshApplied    uint64
+	runReadOnly       func(providers.Registry, context.Context, string, model.Capability, model.Task, map[string]string, []model.Handoff) (execution.FixtureInput, error)
+	privateWriter     privateWriteExecutor
+	cfg               model.Config
+	db                *store.Store
+	reg               providers.Registry
+	ctx               context.Context
+	stop              context.CancelFunc
+	wg                sync.WaitGroup
+	mu                sync.Mutex
+	jobCond           *sync.Cond
+	jobs              map[string]model.Job
+	active            map[string]context.CancelFunc
+	orphaned          map[string]string
+	cooldown          map[string]time.Time
+	transient         map[string][]time.Time
+	openCodeHealth    map[openCodeHealthKey]openCodeHealth
+	openCodeSuccess   map[openCodeReceiptKey]time.Time
+	openCodeSequence  uint64
+	openCodeHistory   OpenCodeHealthHistory
+	quotas            map[string][]providers.Quota
+	quotaRefreshedAt  time.Time
+	quotaRefreshing   atomic.Bool
+	readQuotas        func()
+	agyHistory        []providers.Quota
+	cb                *CircuitBreaker
+	closed            bool
+	fatal             error
+	snapshots         string
+	artifacts         string
+	scratch           string
 }
 
 func New(c model.Config, db *store.Store, reg providers.Registry) (*Engine, error) {
@@ -70,6 +74,7 @@ func newEngine(c model.Config, db *store.Store, reg providers.Registry, writer p
 		orphaned: map[string]string{}, cooldown: map[string]time.Time{}, transient: map[string][]time.Time{}, quotas: map[string][]providers.Quota{},
 		snapshots: filepath.Join(db.Dir, "snapshots"), artifacts: filepath.Join(db.Dir, "artifacts"), scratch: filepath.Join(db.Dir, "scratch"),
 		cb: NewCircuitBreaker()}
+	e.runReadOnly = providers.Registry.Run
 	e.readQuotas = e.readQuotasOnce
 	e.jobCond = sync.NewCond(&e.mu)
 	for _, d := range []string{e.snapshots, e.artifacts, e.scratch} {
@@ -158,6 +163,10 @@ func newEngine(c model.Config, db *store.Store, reg providers.Registry, writer p
 	if e.fatal != nil {
 		return nil, e.fatal
 	}
+	if reg.RefreshOpenCode != nil {
+		e.setOpenCodeCandidates(nil, "OPENCODE_CATALOG_UNVERIFIED")
+		e.wg.Go(e.periodicOpenCodeRefresh)
+	}
 	if c.EnableCodexBar {
 		e.loadQuotaHistory()
 		e.wg.Go(e.refreshQuotas)
@@ -197,8 +206,10 @@ func (e *Engine) IsExecutable(provider string) bool {
 	if e == nil {
 		return false
 	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	norm := normalizeProvider(provider)
-	for _, c := range e.reg.Candidates {
+	for _, c := range e.candidatesLocked() {
 		if normalizeProvider(c.Provider) == norm {
 			if c.Status == "available" {
 				return true
@@ -396,7 +407,11 @@ func (e *Engine) Submit(s model.Submission) (model.Job, error) {
 
 // SubmitRouted admits client intent and its optional first decision atomically.
 func (e *Engine) SubmitRouted(s model.Submission, initial *model.InitialRoute) (model.Job, error) {
-	j, _, err := e.submitRouted(s, initial, false)
+	return e.SubmitRoutedContext(context.Background(), s, initial)
+}
+
+func (e *Engine) SubmitRoutedContext(ctx context.Context, s model.Submission, initial *model.InitialRoute) (model.Job, error) {
+	j, _, err := e.submitRouted(ctx, s, initial, false)
 	return j, err
 }
 
@@ -416,21 +431,44 @@ func (e *Engine) submissionRoutingProfile(s model.Submission, repo model.Repo) r
 
 // SubmitAutoRouted selects and persists the first decision using one preference read.
 func (e *Engine) SubmitAutoRouted(s model.Submission, category string, complexity *float64) (model.Job, *model.InitialRoute, error) {
+	return e.SubmitAutoRoutedContext(context.Background(), s, category, complexity)
+}
+
+func (e *Engine) SubmitAutoRoutedContext(ctx context.Context, s model.Submission, category string, complexity *float64) (model.Job, *model.InitialRoute, error) {
 	if category != "" {
 		s.Category = category
 	}
 	if complexity != nil {
 		s.HasComplexity, s.Complexity = true, *complexity
 	}
-	return e.submitRouted(s, nil, true)
+	return e.submitRouted(ctx, s, nil, true)
+}
+
+// Project the same worker input for price admission, dispatch and evidence.
+func workerTask(j model.Job) model.Task {
+	task := j.Task
+	if !j.RepositoryContextAuthorized && task.DataClass != model.PrivateSourceData {
+		task.ObjectiveOnlyInput = true
+		task.AllowedPaths = nil
+		task.UntrackedPaths = nil
+	}
+	return task
+}
+
+func workerCostEvidence(cost *model.CostEvidence, task model.Task) *model.CostEvidence {
+	if cost != nil && cost.VerifiedRoute != nil && cost.VerifiedRoute.Scope != task.AttemptScope() {
+		return nil
+	}
+	return cost
 }
 
 func (e *Engine) previewInitialRoute(j model.Job) *model.InitialRoute {
+	j.Task = workerTask(j)
 	var complexity *float64
 	if j.Task.HasComplexity || j.Task.Complexity != 0 {
 		complexity = &j.Task.Complexity
 	}
-	decision, candidate := e.evaluateAutoRoute(j.RepoID, j.Task.Category, complexity, j.Task, j.CreatedAt, j.RoutingProfile, j.QualityRole)
+	decision, candidate := e.evaluateJobRoute(j, j.Task.Category, complexity, j.CreatedAt)
 	if candidate == nil {
 		return nil
 	}
@@ -443,14 +481,21 @@ func (e *Engine) previewInitialRoute(j model.Job) *model.InitialRoute {
 	}
 }
 
-func (e *Engine) submitRouted(s model.Submission, initial *model.InitialRoute, auto bool) (model.Job, *model.InitialRoute, error) {
+func (e *Engine) submitRouted(ctx context.Context, s model.Submission, initial *model.InitialRoute, auto bool) (model.Job, *model.InitialRoute, error) {
 	if err := e.resolveSubmissionRepository(&s); err != nil {
 		return model.Job{}, initial, err
 	}
 	e.mu.Lock()
 	repo, ok := e.cfg.Repositories[s.RepoID]
-	if ok && s.RequestID == "" {
-		_ = s.Normalize("", &e.cfg)
+	if ok && (s.RequestID == "" || s.DataClass == "" || s.Mode == "patch" && len(s.AllowedPaths) == 0) {
+		if err := s.Normalize("", &e.cfg); err != nil {
+			e.mu.Unlock()
+			if err == model.ErrInferredPatch {
+				j, replayErr := e.ReplayInferredPatch(ctx, s)
+				return j, j.InitialRoute, replayErr
+			}
+			return model.Job{}, initial, err
+		}
 	}
 	capPolicy := e.cfg.CapacityPolicy
 	e.mu.Unlock()
@@ -461,15 +506,39 @@ func (e *Engine) submitRouted(s model.Submission, initial *model.InitialRoute, a
 	if s.Decompose {
 		role = "planning"
 	}
+	if s.ObjectiveOnly && (s.Decompose || s.ExecutionProfile == model.TrustedLocalProfile || s.ExecutionProfile == "implementation" || s.ExecutionProfile == "review") {
+		return model.Job{}, initial, model.Error("POLICY_DENIED", "repository work requires an explicit data class and path scope")
+	}
 	if fault := s.Task.Validate(repo); fault != nil {
 		return model.Job{}, initial, e.submissionError(s, fault)
 	}
+	// Preserve the original normalized intent and budget for idempotent replays.
+	// An objective-only worker receives a read-only, empty workspace.
+	task := s.Task
+	if s.ObjectiveOnly && task.Mode == "patch" {
+		task.DeadlineSeconds = int(task.Deadline().Seconds())
+		task.Mode = "read_only"
+	}
 	now := time.Now().UTC()
-	j := model.Job{ID: newID(now), RepoID: s.RepoID, RequestID: s.RequestID, Task: s.Task, QualityRole: role, RoutingMode: mode, Status: model.Created,
+	j := model.Job{RepositoryContextAuthorized: !s.ObjectiveOnly, ID: newID(now), RepoID: s.RepoID, RequestID: s.RequestID, Task: task, QualityRole: role, RoutingMode: mode, Status: model.Created,
 		CreatedAt: now, DeadlineAt: now.Add(s.Task.Deadline()), PolicyDigest: repo.PolicyDigest()}
+	if task.Mode != s.Mode {
+		j.IntendedMode = s.Mode
+	}
+	ctx, cancel := context.WithDeadline(ctx, j.DeadlineAt)
+	defer cancel()
+	// A valid historical replay may still return its existing job. A new private
+	// request with inferred scope cannot refresh providers, select a route or run.
+	var admissionErr error
+	if s.ObjectiveOnly && s.DataClass == model.PrivateSourceData {
+		admissionErr = model.Error("POLICY_DENIED", "private source requires an explicit data class and path scope")
+	}
+	if admissionErr == nil && ctx.Err() == nil && repoAllowsProvider(repo, "opencode") && !e.hasSubmission(s.RepoID, s.RequestID) {
+		e.RefreshOpenCodeCatalog(ctx)
+	}
 	profile := e.submissionRoutingProfile(s, repo)
 	j.RoutingProfile, j.RoutingProfileSource, j.RoutingPreferenceWarning = profile.profile, profile.source, profile.warning
-	if auto {
+	if auto && admissionErr == nil && ctx.Err() == nil {
 		initial = e.previewInitialRoute(j)
 	}
 	if !model.ValidID(s.RequestID) {
@@ -495,7 +564,7 @@ func (e *Engine) submitRouted(s model.Submission, initial *model.InitialRoute, a
 		recovered = route
 		return matched
 	}
-	accepted, err := e.insertRouted([]model.Job{j}, model.SubmissionIntentDigest(s), nil, audit, legacyMatch)
+	accepted, err := e.insertRouted(ctx, []model.Job{j}, model.SubmissionIntentDigest(s), admissionErr, audit, legacyMatch)
 	if err == nil && recovered != nil {
 		accepted.InitialRoute = recovered
 	}
@@ -503,6 +572,55 @@ func (e *Engine) submitRouted(s model.Submission, initial *model.InitialRoute, a
 		return accepted, initial, err
 	}
 	return accepted, accepted.InitialRoute, nil
+}
+
+// ReplayInferredPatch looks up an older normalized request without entering admission.
+func (e *Engine) ReplayInferredPatch(ctx context.Context, s model.Submission) (model.Job, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	job, ok := e.requestJob(s.RepoID, s.RequestID)
+	if !s.ObjectiveOnly || s.Mode != "patch" || !ok {
+		return model.Job{}, model.ErrInferredPatch
+	}
+	repo := e.cfg.Repositories[s.RepoID]
+	if !e.repoAllowed(job) || job.Task.DataClass == model.PrivateSourceData && !repo.PrivateSource.Active(time.Now()) {
+		return model.Job{}, model.Error("NOT_FOUND", "job not found under current repository policy")
+	}
+	conflict := model.Error("IDEMPOTENCY_CONFLICT", "request ID already has different input")
+	if job.RepositoryContextAuthorized || job.Task.WorkerDepth != 0 || job.Task.Mode != "patch" || s.Task.Validate(repo) != nil {
+		return model.Job{}, conflict
+	}
+	digest, err := e.db.SubmissionDigest(ctx, job)
+	if err != nil {
+		return model.Job{}, err
+	}
+	var first *store.JobRoutingAudit
+	if !strings.HasPrefix(digest, "v2:") {
+		history, err := e.db.GetRoutingAudit(job.ID)
+		if err != nil {
+			return model.Job{}, err
+		}
+		if len(history) > 0 && history[0].AttemptNumber == 1 {
+			first = &history[0]
+		}
+	}
+	match, route := matchLegacySubmission(s, digest, job, first)
+	if !match {
+		return model.Job{}, conflict
+	}
+	if route != nil {
+		job.InitialRoute = route
+		s.PreferredProvider, s.PreferredModel, s.TargetEffort = route.Provider, route.Model, route.ResolvedEffort
+	}
+	// Retention removes large input fields from old terminal jobs. Their
+	// complete input is still bound by the durable submission digest above.
+	if job.Task.Objective == "" && model.Terminal(job.Status) && time.Since(job.CreatedAt) >= 7*24*time.Hour {
+		clearRetainedInput(&s.Task)
+	}
+	if model.Digest(s.Task) != model.Digest(job.Task) {
+		return model.Job{}, conflict
+	}
+	return job, nil
 }
 
 func (e *Engine) resolveSubmissionRepository(s *model.Submission) error {
@@ -540,6 +658,19 @@ func (e *Engine) requestJob(repo, request string) (model.Job, bool) {
 // Earlier MCP versions hashed a validated task after applying the automatic selection.
 // Only replay that transformation when the original audit and stored task agree.
 func matchLegacySubmission(s model.Submission, digest string, job model.Job, a *store.JobRoutingAudit) (bool, *model.InitialRoute) {
+	if s.WorkerDepth > 1 {
+		return false, nil
+	}
+	if strings.HasPrefix(digest, "v2:") {
+		if !s.ObjectiveOnly || job.RepositoryContextAuthorized {
+			return false, nil
+		}
+		s.ObjectiveOnly = false
+		return model.SubmissionIntentDigest(s) == digest, nil
+	}
+	if s.ObjectiveOnly && !job.RepositoryContextAuthorized {
+		s.ObjectiveOnly = false
+	}
 	exact := model.Digest(s) == digest
 	if a == nil {
 		return exact, nil
@@ -758,17 +889,20 @@ func randBytes() []byte {
 }
 
 func (e *Engine) SubmitBatch(b model.Batch) (model.Job, error) {
-	return e.submitBatch(b, nil, nil)
+	return e.SubmitBatchContext(context.Background(), b, nil)
 }
 
 func (e *Engine) SubmitM1Batch(b model.Batch, routes []model.OpenCodeRoute, admissionErr error) (model.Job, error) {
 	if admissionErr == nil && len(routes) == 0 {
 		admissionErr = model.Error("M1_ROUTE_NOT_VERIFIED", "no OpenCode model has verified M1 admission")
 	}
-	return e.submitBatch(b, routes, admissionErr)
+	return e.SubmitBatchContext(context.Background(), b, func(context.Context) ([]model.OpenCodeRoute, error) {
+		return routes, admissionErr
+	})
 }
 
-func (e *Engine) submitBatch(b model.Batch, routes []model.OpenCodeRoute, admissionErr error) (model.Job, error) {
+// SubmitBatchContext evaluates optional receiver admission under the validated batch deadline.
+func (e *Engine) SubmitBatchContext(ctx context.Context, b model.Batch, checkRoutes func(context.Context) ([]model.OpenCodeRoute, error)) (model.Job, error) {
 	e.mu.Lock()
 	repo, ok := e.cfg.Repositories[b.RepoID]
 	capPolicy := e.cfg.CapacityPolicy
@@ -811,7 +945,7 @@ func (e *Engine) submitBatch(b model.Batch, routes []model.OpenCodeRoute, admiss
 		return model.Job{}, err
 	}
 	now := time.Now().UTC()
-	parent := model.Job{ID: newID(now), RepoID: b.RepoID, RequestID: b.RequestID, Status: model.Created, CreatedAt: now,
+	parent := model.Job{RepositoryContextAuthorized: true, ID: newID(now), RepoID: b.RepoID, RequestID: b.RequestID, Status: model.Created, CreatedAt: now,
 		PolicyDigest: repo.PolicyDigest(), Distinct: b.Independence == "distinct_provider"}
 	parent.RoutingProfile, parent.RoutingProfileSource, parent.RoutingPreferenceWarning = e.defaultRoutingProfile(b.RepoID, repo, b.RoutingProfile)
 	parent.Task.WorkspaceMode = b.WorkspaceMode
@@ -844,8 +978,12 @@ func (e *Engine) submitBatch(b model.Batch, routes []model.OpenCodeRoute, admiss
 		}
 		it.WorkspaceMode = parent.Task.WorkspaceMode
 		longest = max(longest, it.Task.Deadline())
-		child := model.Job{ID: ids[it.Key], RepoID: b.RepoID, Parent: parent.ID, Key: it.Key, Task: it.Task, QualityRole: role, RoutingMode: mode, Status: model.Created,
+		child := model.Job{RepositoryContextAuthorized: true, ID: ids[it.Key], RepoID: b.RepoID, Parent: parent.ID, Key: it.Key, Task: it.Task, QualityRole: role, RoutingMode: mode, Status: model.Created,
 			CreatedAt: now, DeadlineAt: now.Add(it.Task.Deadline()), PolicyDigest: parent.PolicyDigest}
+		child.Task.WorkerDepth = b.WorkerDepth
+		if b.WorkerDepth > 0 {
+			child.Task.MaxDepth = max(1, child.Task.MaxDepth)
+		}
 		child.RoutingProfile, child.RoutingProfileSource = parent.RoutingProfile, parent.RoutingProfileSource
 		if it.RoutingProfile != "" {
 			child.RoutingProfile, child.RoutingProfileSource = it.RoutingProfile, "request"
@@ -857,9 +995,6 @@ func (e *Engine) submitBatch(b model.Batch, routes []model.OpenCodeRoute, admiss
 			return model.Job{}, err
 		}
 		child.HandoffFrom = slices.Clone(it.HandoffFrom)
-		if child.Key == "receive" {
-			child.M1OpenCodeRoutes = slices.Clone(routes)
-		}
 		parent.Children = append(parent.Children, child.ID)
 		for _, p := range it.AllowedPaths {
 			if !slices.Contains(parent.Task.AllowedPaths, p) {
@@ -877,9 +1012,33 @@ func (e *Engine) submitBatch(b model.Batch, routes []model.OpenCodeRoute, admiss
 			return model.Job{}, model.Error("POLICY_DENIED", "batch untracked path is outside scope")
 		}
 	}
+	if b.DeadlineSeconds != 0 {
+		longest = time.Duration(b.DeadlineSeconds) * time.Second
+	}
+	parent.DeadlineAt = now.Add(longest)
+	ctx, cancel := context.WithDeadline(ctx, parent.DeadlineAt)
+	defer cancel()
+	var admissionErr error
+	if ctx.Err() == nil && !e.hasSubmission(b.RepoID, b.RequestID) {
+		if checkRoutes != nil {
+			var routes []model.OpenCodeRoute
+			routes, admissionErr = checkRoutes(ctx)
+			for i := 1; i < len(jobs); i++ {
+				if jobs[i].Key == "receive" {
+					jobs[i].M1OpenCodeRoutes = slices.Clone(routes)
+				}
+			}
+		}
+		if ctx.Err() == nil && repoAllowsProvider(repo, "opencode") {
+			e.RefreshOpenCodeCatalog(ctx)
+		}
+	}
 	if parent.Distinct {
 		families := map[string]bool{}
-		for _, c := range e.reg.Candidates {
+		e.mu.Lock()
+		candidates := e.candidatesLocked()
+		e.mu.Unlock()
+		for _, c := range candidates {
 			if c.Status == "available" && repoAllowsProvider(repo, c.Provider) {
 				families[providers.Family(c.Provider)] = true
 			}
@@ -888,10 +1047,6 @@ func (e *Engine) submitBatch(b model.Batch, routes []model.OpenCodeRoute, admiss
 			admissionErr = model.Error("NO_ELIGIBLE_ROUTE", "insufficient distinct providers")
 		}
 	}
-	if b.DeadlineSeconds != 0 {
-		longest = time.Duration(b.DeadlineSeconds) * time.Second
-	}
-	parent.DeadlineAt = now.Add(longest)
 	for i := 1; i < len(jobs); i++ {
 		if jobs[i].DeadlineAt.After(parent.DeadlineAt) {
 			jobs[i].DeadlineAt = parent.DeadlineAt
@@ -900,9 +1055,9 @@ func (e *Engine) submitBatch(b model.Batch, routes []model.OpenCodeRoute, admiss
 	jobs[0] = parent
 	legacyMatch := func(digest string, job model.Job, _ *store.JobRoutingAudit) bool {
 		// Older batches stored explicit zero and omission identically.
-		return len(job.Children) > 0 && digest == model.Digest(b)
+		return b.WorkerDepth <= 1 && len(job.Children) > 0 && digest == model.Digest(b)
 	}
-	return e.insertRouted(jobs, model.BatchIntentDigest(b), admissionErr, nil, legacyMatch)
+	return e.insertRouted(ctx, jobs, model.BatchIntentDigest(b), admissionErr, nil, legacyMatch)
 }
 
 func validateDAG(items []model.Item, keys map[string]int) error {
@@ -936,7 +1091,7 @@ func validateDAG(items []model.Item, keys map[string]int) error {
 	return nil
 }
 
-func (e *Engine) insertRouted(jobs []model.Job, digest string, admissionErr error, audit *store.JobRoutingAudit, legacyMatch store.LegacyMatch) (model.Job, error) {
+func (e *Engine) insertRouted(ctx context.Context, jobs []model.Job, digest string, admissionErr error, audit *store.JobRoutingAudit, legacyMatch store.LegacyMatch) (model.Job, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := e.unavailable(); err != nil {
@@ -947,14 +1102,23 @@ func (e *Engine) insertRouted(jobs []model.Job, digest string, admissionErr erro
 		if !e.repoAllowed(existing) {
 			return model.Job{}, model.Error("NOT_FOUND", "job not found under current repository policy")
 		}
+		// A prior receipt can outlive its caller. Bound the durable identity
+		// check and prohibit insertion if the expected receipt is missing.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		admissionErr = model.Error("NOT_FOUND", "previous submission is missing")
 	} else if len(e.jobs)+len(jobs) > 1000 {
 		admissionErr = model.Error("RESOURCE_LIMIT", "local job capacity reached")
 	}
-	id, inserted, err := e.db.InsertRouted(jobs, digest, admissionErr, audit, legacyMatch)
+	id, inserted, err := e.db.InsertRouted(ctx, jobs, digest, admissionErr, audit, legacyMatch)
 	if errors.Is(err, store.ErrConflict) {
 		return model.Job{}, model.Error("IDEMPOTENCY_CONFLICT", "request ID already has different input")
 	}
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return model.Job{}, ctxErr
+		}
 		return model.Job{}, err
 	}
 	if inserted {
@@ -1364,7 +1528,7 @@ func (e *Engine) aggregate(j model.Job) {
 		j.Reason = "BATCH_CHILD_FAILED"
 	} else if reviewPending {
 		j.Status, j.Reason = model.Blocked, "INDEPENDENT_REVIEW_NOT_APPROVED"
-	} else if j.Task.DataClass == model.PrivateSourceData && !e.privateBatchReviewsBound(j) {
+	} else if !e.batchReviewsBound(j) {
 		j.Status, j.Reason = model.Blocked, "HANDOFF_INVALID"
 	}
 	if j.Task.Decompose && j.Status == model.Completed {
@@ -1390,6 +1554,10 @@ func (e *Engine) run(ctx context.Context, j model.Job) {
 		if err == nil && j.SnapshotID != "" && s.ID != j.SnapshotID {
 			err = model.Error("SNAPSHOT_CHANGED", "private source snapshot changed during retry")
 		}
+	} else if !j.RepositoryContextAuthorized {
+		if j.Task.Mode != "read_only" || len(j.Children) > 0 || j.Task.Decompose || len(j.HandoffFrom) > 0 {
+			err = model.Error("POLICY_DENIED", "repository work requires an explicit data class and path scope")
+		}
 	} else if j.SnapshotID == "" {
 		s, err = execution.Capture(ctx, repo, j.Task)
 		if err == nil {
@@ -1405,6 +1573,9 @@ func (e *Engine) run(ctx context.Context, j model.Job) {
 		}
 	} else {
 		s, err = execution.LoadSnapshot(e.snapshots, j.SnapshotID)
+	}
+	if err == nil && len(j.Children) == 0 && repoAllowsProvider(repo, "opencode") {
+		e.RefreshOpenCodeCatalog(ctx)
 	}
 	e.mu.Lock()
 	j = e.jobs[j.ID]
@@ -1481,6 +1652,7 @@ func (e *Engine) run(ctx context.Context, j model.Job) {
 	}
 	now := time.Now()
 	routed := j
+	routed.Task = workerTask(j)
 	if planning {
 		routed.Task = planningTask(j.Task, requiredReview || j.Task.Risk == "critical")
 		routed.QualityRole = "planning"
@@ -1537,11 +1709,12 @@ func (e *Engine) run(ctx context.Context, j model.Job) {
 		dispatchTask.TargetEffort = j.InitialRoute.ResolvedEffort
 	}
 	scope := dispatchTask.AttemptScope()
+	attemptCost := workerCostEvidence(openCodeAttemptCost(c), dispatchTask)
 	j.Attempts = append(slices.Clone(j.Attempts), model.Attempt{
-		EffectiveScope: &scope, ResolvedEffort: providers.AdapterEffort(c, dispatchTask), AGYWeeklyBuffer: selected.WeeklyBuffer,
+		ObservedAGYProfile: providers.ObservedAGYProfile(c, dispatchTask), EffectiveScope: &scope, ResolvedEffort: providers.AdapterEffort(c, dispatchTask), AGYWeeklyBuffer: selected.WeeklyBuffer,
 		Number: n, ProbeID: probeID, Provider: c.Provider, Model: c.Model, Fingerprint: c.Fingerprint,
-		OpenCodeAccount: c.OpenCodeAccount, OpenCodeTransport: c.OpenCodeTransport, OpenCodeEndpoint: c.OpenCodeEndpoint, OpenCodeRecheck: j.Task.OpenCodeRecheck, StartedAt: at,
-		DeadlineAt: at.Add(budget), HeartbeatAt: at, Handoffs: handoffManifests(handoffs), Cost: c.Cost})
+		OpenCodeCatalogSHA256: c.OpenCodeCatalogSHA256, OpenCodeAccount: c.OpenCodeAccount, OpenCodeTransport: c.OpenCodeTransport, OpenCodeEndpoint: c.OpenCodeEndpoint, OpenCodeRecheck: j.Task.OpenCodeRecheck, StartedAt: at,
+		DeadlineAt: at.Add(budget), HeartbeatAt: at, Handoffs: handoffManifests(handoffs), Cost: attemptCost})
 	if checkpoint != nil {
 		j.Attempts[len(j.Attempts)-1].ResumedCheckpoint = checkpoint.ArtifactID
 	}
@@ -1583,7 +1756,7 @@ func (e *Engine) run(ctx context.Context, j model.Job) {
 		} else if providerTask.DataClass == model.PrivateSourceData {
 			out, err = e.reg.RunPrivate(runCtx, dir, c, providerTask, files, handoffs, repo.PrivateSource)
 		} else {
-			out, err = e.reg.Run(runCtx, dir, c, providerTask, files, handoffs)
+			out, err = e.runReadOnly(e.reg, runCtx, dir, c, providerTask, files, handoffs)
 		}
 	}
 	if err == nil && out.Failure != "" {
@@ -1610,6 +1783,9 @@ func (e *Engine) run(ctx context.Context, j model.Job) {
 	e.mu.Unlock()
 
 	verification := []string{"SCOPED_CONTEXT", "PROCESS_EXIT"}
+	if !j.RepositoryContextAuthorized && j.Task.DataClass != model.PrivateSourceData {
+		verification[0] = "OBJECTIVE_ONLY"
+	}
 	if c.Mode == "fixture" {
 		verification = append(verification, "FIXTURE_OUTPUT")
 	} else if c.Provider == "opencode" {
@@ -1646,15 +1822,16 @@ func (e *Engine) run(ctx context.Context, j model.Job) {
 			verification = append(verification, "NATIVE_SESSION_CONTINUATION")
 		}
 	}
-	result := &model.Result{Summary: out.Summary, SummarySHA256: model.Hash([]byte(out.Summary)), Verification: verification, Cost: c.Cost, Checks: checks}
+	result := &model.Result{Summary: out.Summary, SummarySHA256: model.Hash([]byte(out.Summary)), Verification: verification, Cost: attemptCost, Checks: checks}
 	if j.Task.DataClass == model.PrivateSourceData && repo.PrivateSource != nil {
 		result.GrantDigest = model.Digest(repo.PrivateSource)
 		result.SnapshotID = s.ID
 		result.Verification = append(result.Verification, "PRIVATE_GRANT_BOUND")
 	}
-	if err == nil && c.Provider == "opencode" && c.Mode == "tool_free" && providers.OpenCodeIdentityMatches(c.Model, c.Fingerprint) {
-		result.Cost = &model.CostEvidence{Policy: "FREE_ONLY", Status: "ZERO_PRICE_CATALOG", Documented: "VERIFIED",
-			RuntimeVerified: "VERIFIED", Account: model.OpenCodeAnonymous}
+	if err == nil && c.Provider == "opencode" {
+		if actual := openCodeObservedCost(c, dispatchTask, out.OpenCode); actual != nil {
+			result.Cost = actual
+		}
 	}
 	if out.AGY != nil {
 		result.Cost = out.AGY.Cost
@@ -1739,6 +1916,7 @@ func (e *Engine) run(ctx context.Context, j model.Job) {
 	a.HeartbeatAt = end
 	a.Code = faultCode(err)
 	a.Cost = result.Cost
+	a.ObservedInput = out.ObservedInput
 	a.Checks = checks
 	if trusted && worktree != nil && err != nil && !errors.Is(err, execution.ErrCleanup) {
 		artifactID := fmt.Sprintf("%s-checkpoint-%d", j.ID, a.Number)
@@ -1898,7 +2076,12 @@ func (e *Engine) eligibleCandidates(j *model.Job, now time.Time, repo *model.Rep
 		return h, known
 	}
 
-	for _, c := range e.reg.Candidates {
+	budgetTask := j.Task
+	if j.IntendedMode != "" {
+		budgetTask.Mode = j.IntendedMode
+	}
+	pin := openCodeTaskPin(j.Task)
+	for _, c := range e.candidatesLocked() {
 		reason := ""
 		normProvider := normalizeProvider(c.Provider)
 		sameAccount := e.quotaAccountMatches(c)
@@ -1913,8 +2096,8 @@ func (e *Engine) eligibleCandidates(j *model.Job, now time.Time, repo *model.Rep
 		if normProvider == "agy" {
 			family = providers.AGYModelFamily(c.Model)
 		}
-		estimate := providers.Estimate(c, j.Task)
-		budget, fits := providers.Budget(now, j.DeadlineAt, j.Task, estimate)
+		estimate := providers.Estimate(c, budgetTask)
+		budget, fits := providers.Budget(now, j.DeadlineAt, budgetTask, estimate)
 		switch {
 		case repo != nil && !repoAllowsProvider(*repo, c.Provider):
 			reason = "REPO_PROVIDER_POLICY"
@@ -1923,6 +2106,10 @@ func (e *Engine) eligibleCandidates(j *model.Job, now time.Time, repo *model.Rep
 			if reason == "" {
 				reason = "PROVIDER_UNAVAILABLE"
 			}
+		case pin != "" && (c.Provider != "opencode" || c.Model != pin):
+			reason = "OPENCODE_PINNED_ROUTE_REQUIRED"
+		case free && !providers.OpenCodeTaskAllowed(c, j.Task):
+			reason = "OPENCODE_TASK_POLICY"
 		case j.Task.RoleCalibration && (c.Provider != j.Task.PreferredProvider || c.Model != j.Task.PreferredModel ||
 			c.Provider == "opencode" && c.OpenCodeTransport != model.OpenCodeNativeReadAsk):
 			reason = "ROLE_CALIBRATION_ROUTE_REQUIRED"
@@ -1949,7 +2136,7 @@ func (e *Engine) eligibleCandidates(j *model.Job, now time.Time, repo *model.Rep
 		case !providers.AuditRouteAllows(c, j.Task, now):
 			reason = "AUDIT_ROLE_OR_FRESHNESS_GATE"
 		case len(j.M1OpenCodeRoutes) != 0 && (!free || !slices.ContainsFunc(j.M1OpenCodeRoutes, func(r model.OpenCodeRoute) bool {
-			return r.Fingerprint == c.Fingerprint && OpenCodeGateApplies("model", r.Model, r.Account, r.OpenCodeTransport, c)
+			return r.OpenCodeCatalogSHA256 == c.OpenCodeCatalogSHA256 && (r.OpenCodeEndpoint == c.OpenCodeEndpoint || r.OpenCodeCatalogSHA256 == "" && r.OpenCodeEndpoint == "") && r.Fingerprint == c.Fingerprint && OpenCodeGateApplies("model", r.Model, r.Account, r.OpenCodeTransport, c)
 		})):
 			reason = "M1_ROUTE_NOT_VERIFIED"
 		case len(j.HandoffFrom) != 0 && !providers.AllowsHandoff(c, j.Task):
@@ -1978,7 +2165,7 @@ func (e *Engine) eligibleCandidates(j *model.Job, now time.Time, repo *model.Rep
 		case e.cb.stateAt(c.Provider, now) == CircuitOpen:
 			reason = "CIRCUIT_BREAKER_OPEN"
 		}
-		d := model.Decision{Provider: c.Provider, Model: c.Model, Fingerprint: c.Fingerprint, Cost: c.Cost,
+		d := model.Decision{Provider: c.Provider, Model: c.Model, Fingerprint: c.Fingerprint, Cost: workerCostEvidence(c.Cost, j.Task),
 			OpenCodeAccount: c.OpenCodeAccount, OpenCodeTransport: c.OpenCodeTransport, EstimateSeconds: int(estimate.Seconds()),
 			ControllerRemaining: controllerRemaining, TaskClass: j.Task.TaskClass, QualityRole: role, QualityTier: quality.Tier, QualitySource: quality.Source,
 			FPTier: providers.FPTier(normProvider, c.Model)}
@@ -2085,10 +2272,6 @@ func (e *Engine) eligibleCandidates(j *model.Job, now time.Time, repo *model.Rep
 					d.WarningCodes = append(d.WarningCodes, "HEADROOM_DEGRADED")
 				}
 			}
-		} else if free && reason == "" {
-			// The free pool has no numeric quota; an eligible route with no
-			// active gate reports full headroom for F/P scoring.
-			d.HeadroomPercent, d.HeadroomState = 100, headroomHealthy
 		}
 		if reason != "" {
 			d.Reason = reason
@@ -2299,7 +2482,7 @@ func finishWithoutRoute(j *model.Job) {
 	}
 	for _, decision := range j.Route {
 		switch decision.Reason {
-		case "ZERO_COST_UNVERIFIED", "HANDOFF_PROVIDER_POLICY", "AGY_PROFILE_UNVERIFIED", "WRITER_ISOLATION_UNVERIFIED", "TRUSTED_LOCAL_PROVIDER_UNAVAILABLE", "BINARY_CHANGED",
+		case "OPENCODE_CATALOG_UNVERIFIED", "OPENCODE_CATALOG_EMPTY", "OPENCODE_TASK_POLICY", "OPENCODE_PINNED_ROUTE_REQUIRED", "OPENCODE_ROUTE_UNVERIFIED", "ZERO_COST_UNVERIFIED", "HANDOFF_PROVIDER_POLICY", "AGY_PROFILE_UNVERIFIED", "WRITER_ISOLATION_UNVERIFIED", "TRUSTED_LOCAL_PROVIDER_UNAVAILABLE", "BINARY_CHANGED",
 			"COOLDOWN", "OPENCODE_MODEL_IN_FLIGHT", "OPENCODE_RECHECK_DEFERRED", "OPENCODE_RECHECK_ROUTE_REQUIRED", "ROLE_CALIBRATION_ROUTE_REQUIRED", "QUOTA_EXHAUSTED", "M1_ROUTE_NOT_VERIFIED", "QUALITY_EVIDENCE_REQUIRED", "PRICE_EVIDENCE_REQUIRED", "QUOTA_CRITICAL_HEADROOM", reserveReason, "AGY_WEEKLY_PACING",
 			"ACCOUNT_ATTESTATION_REQUIRED", "ACCOUNT_MISMATCH", "OWNER_CONSENT_REQUIRED", "GRANT_EXPIRED", "DATA_HANDLING_UNREVIEWED", "PRIVATE_SOURCE_ROUTE_DENIED":
 			j.Status, j.Reason = model.Blocked, decision.Reason
@@ -2488,11 +2671,7 @@ func (e *Engine) collect(now time.Time) {
 				}
 			}
 		} else if j.Task.Objective != "" || j.Result != nil && j.Result.Summary != "" {
-			j.Task.Objective = ""
-			j.Task.FollowUp = ""
-			j.Task.Acceptance = nil
-			j.Task.AllowedPaths = nil
-			j.Task.UntrackedPaths = nil
+			clearRetainedInput(&j.Task)
 			if j.Result != nil {
 				out := *j.Result
 				out.Summary = ""
@@ -2551,4 +2730,10 @@ func (e *Engine) SetQuotaForTest(provider string, rows []providers.Quota) {
 		}
 	}
 	e.rememberQuota(provider, cloned, now)
+}
+
+// clearRetainedInput removes task payloads after their retention window.
+func clearRetainedInput(task *model.Task) {
+	task.Objective, task.FollowUp = "", ""
+	task.Acceptance, task.AllowedPaths, task.UntrackedPaths = nil, nil, nil
 }
