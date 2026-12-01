@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1271,8 +1272,12 @@ func TestLocalTestTimeoutPolicy(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(`{}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := localTest([]string{"--config", cfgPath, "--timeout", "18m"}); err == nil || !strings.Contains(err.Error(), "canonical Git root") {
-		t.Fatalf("18-minute request should reach Swift config validation, got %v", err)
+	want := "local Swift verification requires macOS"
+	if runtime.GOOS == "darwin" {
+		want = "canonical Git root"
+	}
+	if err := localTest([]string{"--config", cfgPath, "--timeout", "18m"}); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("18-minute request should reach Swift verification and report %q, got %v", want, err)
 	}
 	if err := localTest([]string{"--config", cfgPath, "--timeout", "18m1s"}); err == nil || !strings.Contains(err.Error(), "18 minutes") {
 		t.Fatalf("expected 18-minute timeout limit in the error, got %v", err)

@@ -1,54 +1,39 @@
 # Ahenk MCP
 
-Ahenk MCP is a local Go server for delegating bounded tasks to multiple AI providers from an MCP host such as Codex or Claude Code. The host submits the task through Ahenk’s stdio server. Ahenk schedules jobs, chooses eligible models based on quota and policy, and returns results with enough evidence for the controller to review them.
+Ahenk MCP lets a local client such as Codex or Claude Code delegate scoped tasks to multiple AI providers over MCP. It queues jobs, routes them by quota and repository policy, and returns results with a reviewable audit trail.
 
-## Architecture
-
-```mermaid
-flowchart LR
-    Codex["MCP host"] <-->|MCP over stdio| Server["Ahenk MCP"]
-    Server --> Scheduler["Scheduler and route policy"]
-    Scheduler <--> State["SQLite job, quota and audit state"]
-    Scheduler --> Snapshot["WorkspaceSnapshot"]
-    Snapshot --> Worker["Scoped provider worker"]
-    Worker --> Verify["Result and artifact verification"]
-    Verify --> State
-    Verify --> Handoff["Verified batch handoff"]
-    Handoff --> Scheduler
-    Quota["CodexBar and provider usage evidence"] --> Scheduler
-```
-
-## Providers and execution modes
-
-| Provider | Implemented scope |
-| --- | --- |
-| Local fixtures | Offline, explicitly enabled `read_only` and `patch` tasks, including verified batch handoffs. |
-| Antigravity (AGY Headless) | Restricted synthetic pilot through an audited and signed CLI, using the existing authorized local session. Live M1 verified a narrowly scoped synthetic patch. The `analysis` and `review` profiles receive scoped snapshot context and keep provider filesystem tools disabled. |
-| OpenCode Free | Anonymous, tool-free, synthetic `read_only` tasks using a trusted installed OpenCode binary and exact zero-price models. The legacy 2.2.6 adapter defaults to `stateless_text`. Discovery on current native clients requires `native_read_ask`. [Discovery configuration](#intel-opencode-free-discovery) |
-| Codex CLI and Claude CLI | For read-only file analysis, explicitly set `allowed_paths` and a `public` or `synthetic` data class. Ahenk supplies the approved snapshot files. Objective-only requests carry no file contents. Reviewers receive the verified diff for their scoped handoff. The Intel Codex option-parser check and Claude CLI fixtures cover invocation. Live host-to-worker results are tracked separately. [Pilot results](docs/goal-status.md#host-pilot-baseline-on-26-november-2026) |
-| CodexBar | Optional quota observation. Worker headroom requires a fresh observation bound to the worker identity and quota window. |
-| GitHub Copilot CLI | Disabled pending verification of access and cost policies. |
-
-Provider CLI availability, model access, and subscription quotas depend on your own authorized accounts. Sign in to AGY through its supported client before using subscription routes. Historical OpenCode Free acceptance used an anonymous worker. The offline fixture workflow requires no provider account.
+[CI](https://github.com/faoztas/ahenk-mcp/actions/workflows/ci.yml) · [Releases](https://github.com/faoztas/ahenk-mcp/releases) · [Apache-2.0](LICENSE)
 
 ## Requirements and installation
 
-The current source version is `0.7.0`. The [GitHub release](https://github.com/faoztas/ahenk-mcp/releases/tag/v0.7.0) provides `ahenk-darwin-amd64.tar.gz` for Intel Macs, `ahenk-darwin-arm64.tar.gz` for Apple Silicon Macs, and `SHA256SUMS.txt`. Each archive includes the executable, Apache license, and upstream license notices.
+The current source version is `0.7.0`. The tag-triggered release workflow builds the following archives and verifies them against a shared `SHA256SUMS.txt` before publishing. Each archive includes the executable, Apache license, and upstream license notices. [Release workflow](.github/workflows/release.yml)
+
+| Platform | Release archive |
+| --- | --- |
+| macOS, Intel | `ahenk-darwin-amd64.tar.gz` |
+| macOS, Apple Silicon | `ahenk-darwin-arm64.tar.gz` |
+| Linux, x86-64 | `ahenk-linux-amd64.tar.gz` |
+| Linux, ARM64 | `ahenk-linux-arm64.tar.gz` |
 
 ### Install the prebuilt binary
 
-Run this in a native macOS terminal to download the matching archive, verify it, and install Ahenk in `~/.local/bin`. The installation uses macOS system tools and requires no local Go toolchain.
+Run this in a native macOS or Linux terminal. It uses `curl` and `tar` on both platforms, with `shasum` on macOS and `sha256sum` on Linux. Set `tag` to a published release that lists your archive. The script verifies the checksum and the executable's version and platform before installing to `~/.local/bin`. No Go toolchain is required. [GitHub Releases](https://github.com/faoztas/ahenk-mcp/releases)
 
 ```sh
 (
   set -eu
   tag=v0.7.0
+  case "$(uname -s)" in
+    Darwin) os=darwin ;;
+    Linux) os=linux ;;
+    *) printf 'Unsupported operating system\n' >&2; exit 1 ;;
+  esac
   case "$(uname -m)" in
     x86_64) arch=amd64 ;;
-    arm64) arch=arm64 ;;
-    *) printf 'Unsupported macOS architecture\n' >&2; exit 1 ;;
+    arm64|aarch64) arch=arm64 ;;
+    *) printf 'Unsupported machine architecture\n' >&2; exit 1 ;;
   esac
-  package="ahenk-darwin-$arch"
+  package="ahenk-$os-$arch"
   archive="$package.tar.gz"
   base="https://github.com/faoztas/ahenk-mcp/releases/download/$tag"
   downloads="$(mktemp -d)"
@@ -56,18 +41,60 @@ Run this in a native macOS terminal to download the matching archive, verify it,
   cd "$downloads"
   curl -fsSLO "$base/$archive"
   curl -fsSLO "$base/SHA256SUMS.txt"
-  awk -v archive="$archive" '$2 == archive' SHA256SUMS.txt > archive.sha256
-  shasum -a 256 -c archive.sha256
+  awk -v archive="$archive" '
+    NF == 2 && $2 == archive { print; matches++ }
+    END { if (matches != 1) exit 1 }
+  ' SHA256SUMS.txt > archive.sha256
+  case "$os" in
+    darwin) shasum -a 256 -c archive.sha256 ;;
+    linux) sha256sum -c archive.sha256 ;;
+  esac
   tar -xzf "$archive"
   version="$("./$package/ahenk" --version)"
-  test "$version" = "ahenk ${tag#v} darwin/$arch"
+  test "$version" = "ahenk ${tag#v} $os/$arch"
   mkdir -p "$HOME/.local/bin"
   install -m 0755 "$package/ahenk" "$HOME/.local/bin/ahenk"
   "$HOME/.local/bin/ahenk" --version
 )
 ```
 
-Use `~/.local/bin/ahenk` directly or add `~/.local/bin` to your `PATH`. Git is required for registered repositories and the fixture below. Live routes have their own provider CLI, admission, and evidence requirements. The [goal ledger](docs/goal-status.md) tracks live host directions separately from package checks.
+Use `~/.local/bin/ahenk` directly or add `~/.local/bin` to your `PATH`. Git is required for registered repositories and the offline fixture below.
+
+### Try the offline fixture
+
+The fixture exercises the scheduler and a synthetic patch without signing in to a provider. This command creates a disposable Git repository, a private state directory, and a ready-to-use configuration. [Fixture configuration reference](examples/ahenk.fixture.json)
+
+```sh
+(
+  set -eu
+  umask 077
+  demo_dir="$(mktemp -d /tmp/ahenk-demo.XXXXXXXX)"
+  demo_dir="$(cd "$demo_dir" && pwd -P)"
+  mkdir "$demo_dir/state"
+  git init -q "$demo_dir/repo"
+  printf 'before\n' > "$demo_dir/repo/fixture.txt"
+  git -C "$demo_dir/repo" add fixture.txt
+  git -C "$demo_dir/repo" -c user.name=Fixture -c user.email=fixture@example.test \
+    -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm "Initialize fixture"
+  cat > "$demo_dir/ahenk.json" <<EOF
+{
+  "state_dir": "$demo_dir/state",
+  "enable_fixture": true,
+  "repositories": {
+    "demo": {
+      "root": "$demo_dir/repo",
+      "allowed_paths": ["fixture.txt"],
+      "providers": ["fixture-a", "fixture-b"]
+    }
+  },
+  "providers": []
+}
+EOF
+  printf 'Configuration file: %s\n' "$demo_dir/ahenk.json"
+)
+```
+
+Use the printed configuration path in the client setup below and submit the sample `delegate_task` request. [Connect Codex or Claude Code](#connect-codex-or-claude-code)
 
 ### Build from source
 
@@ -79,24 +106,6 @@ cd ahenk-mcp
 mkdir -p bin
 CGO_ENABLED=0 go build -mod=readonly -trimpath -o bin/ahenk ./cmd/ahenk
 bin/ahenk --version
-```
-
-### Try the offline fixture
-
-Create a disposable repository with one committed file. The example downloads the [fixture configuration](examples/ahenk.fixture.json) into a private directory. Replace its two placeholder paths with the paths printed by the script.
-
-```sh
-demo_dir="$(mktemp -d)"
-demo_dir="$(cd "$demo_dir" && pwd -P)"
-mkdir -m 700 "$demo_dir/state"
-git init "$demo_dir/repo"
-printf 'before\n' > "$demo_dir/repo/fixture.txt"
-git -C "$demo_dir/repo" add fixture.txt
-git -C "$demo_dir/repo" -c user.name=Fixture -c user.email=fixture@example.test \
-  -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -m "Initialize fixture"
-curl -fsSL https://raw.githubusercontent.com/faoztas/ahenk-mcp/v0.7.0/examples/ahenk.fixture.json \
-  -o "$demo_dir/ahenk.json"
-printf 'Repository: %s\nState: %s\nConfiguration: %s\n' "$demo_dir/repo" "$demo_dir/state" "$demo_dir/ahenk.json"
 ```
 
 ## Connect Codex or Claude Code
@@ -137,6 +146,35 @@ Ahenk registers 13 MCP tools.
 | Monitor and control jobs | `wait_jobs`, `get_job_status`, `list_jobs`, `cancel_job`, `resume_job` |
 | Inspect the outcome and actual attempts | `get_job_result`, `get_routing_audit` |
 | Inspect availability | `list_capabilities`, `get_provider_quotas`, `get_active_circuit_breakers` |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Codex["MCP host"] <-->|MCP over stdio| Server["Ahenk MCP"]
+    Server --> Scheduler["Scheduler and route policy"]
+    Scheduler <--> State["SQLite job, quota and audit state"]
+    Scheduler --> Snapshot["WorkspaceSnapshot"]
+    Snapshot --> Worker["Scoped provider worker"]
+    Worker --> Verify["Result and artifact verification"]
+    Verify --> State
+    Verify --> Handoff["Verified batch handoff"]
+    Handoff --> Scheduler
+    Quota["CodexBar and provider usage evidence"] --> Scheduler
+```
+
+## Providers and execution modes
+
+| Provider | Implemented scope |
+| --- | --- |
+| Local fixtures | Offline, explicitly enabled `read_only` and `patch` tasks, including verified batch handoffs. |
+| Antigravity (AGY Headless) | Restricted synthetic pilot through an audited and signed CLI, using the existing authorized local session. Live M1 verified a narrowly scoped synthetic patch. The `analysis` and `review` profiles receive scoped snapshot context and keep provider filesystem tools disabled. |
+| OpenCode Free | Anonymous, tool-free, synthetic `read_only` tasks using a trusted installed OpenCode binary and exact zero-price models. The legacy 2.2.6 adapter defaults to `stateless_text`. Discovery on current native clients requires `native_read_ask`. [Discovery configuration](#intel-opencode-free-discovery) |
+| Codex CLI and Claude CLI | For read-only file analysis, explicitly set `allowed_paths` and a `public` or `synthetic` data class. Ahenk supplies the approved snapshot files. Objective-only requests carry no file contents. Reviewers receive the verified diff for their scoped handoff. The Intel Codex option-parser check and Claude CLI fixtures cover invocation. Live host-to-worker results are tracked separately. [Pilot results](docs/goal-status.md#host-pilot-baseline-on-26-november-2026) |
+| CodexBar | Optional quota observation. Worker headroom requires a fresh observation bound to the worker identity and quota window. |
+| GitHub Copilot CLI | Disabled pending verification of access and cost policies. |
+
+Provider CLI availability, model access, and subscription quotas depend on your own authorized accounts. Sign in to AGY through its supported client before using subscription routes. Historical OpenCode Free acceptance used an anonymous worker. The offline fixture workflow requires no provider account.
 
 ## Configuration and security
 
@@ -243,7 +281,7 @@ A batch can order jobs with `depends_on` and pass a verified predecessor's `diff
 
 For a high-level synthetic objective, add `"decompose": true` to `delegate_task`. Ahenk selects a planning-qualified model, validates a graph of one to eight steps, and routes the steps through the same scheduler. The planner cannot change approved paths, provider eligibility, checks, or execution permissions. For patch jobs, a single implementation step keeps the original acceptance criteria. Critical changes and repositories that require review must include a separate reviewer that receives the verified diff. Inspect the parent’s route for the plan hash and retrieve diffs, checks and verdicts from its child jobs.
 
-One stdio process owns each state directory. Additional clients connect to that owner over a local Unix socket when the executable hash, loaded configuration and model audit match. An incompatible connection reports `state_busy` with `next_action` set to `reconnect_after_owner_exits`. After staging a new binary, compare its `shasum -a 256` digest with `binary_sha256` from the host’s `list_capabilities` call for the registered repo. If the digest differs or `scheduler_status` is `state_busy`, let active work finish, close the pilot MCP connections, then reconnect with the same config and state. Verify the expected digest and `active` status before submitting. Replay an existing request with identical input and check its job ID and attempt count. Dynamically registered repositories need registration again after owner restart. On shutdown, Ahenk stops workers. A later connection can resume an eligible job against its original snapshot and deadline. A missing worker lease or cleanup marker quarantines the attempt and can block dispatch.
+One stdio process owns each state directory. Additional clients connect to that owner over a local Unix socket when the executable hash, loaded configuration and model audit match. An incompatible connection reports `state_busy` with `next_action` set to `reconnect_after_owner_exits`. After staging a new binary, compare its digest from `shasum -a 256` on macOS or `sha256sum` on Linux with `binary_sha256` from the host’s `list_capabilities` call for the registered repo. If the digest differs or `scheduler_status` is `state_busy`, let active work finish, close the pilot MCP connections, then reconnect with the same config and state. Verify the expected digest and `active` status before submitting. Replay an existing request with identical input and check its job ID and attempt count. Dynamically registered repositories need registration again after owner restart. On shutdown, Ahenk stops workers. A later connection can resume an eligible job against its original snapshot and deadline. A missing worker lease or cleanup marker quarantines the attempt and can block dispatch.
 
 ### Trusted-local synthetic Go tasks
 
@@ -271,8 +309,6 @@ For diagnostics, start with `ahenk --version` and `ahenk readiness --config FILE
 
 ## Development and testing
 
-Use the [local Swift and XCTest runner](docs/local-swift.md) to verify approved Swift code on macOS or in a disposable iOS Simulator under an enforced network policy.
-
 ```sh
 CGO_ENABLED=0 go test -mod=readonly -count=1 ./...
 CGO_ENABLED=1 go test -mod=readonly -race -count=1 ./...
@@ -280,7 +316,18 @@ CGO_ENABLED=0 go vet -mod=readonly ./...
 go mod verify
 ```
 
-The race detector requires a working C toolchain, such as Xcode Command Line Tools on macOS. Run `make dist` for the Intel archive and `make dist DIST_ARCH=arm64` for the Apple Silicon archive. The [Intel CI package step](.github/workflows/ci.yml) builds twice, compares archive hashes and extracted trees, then runs `TestIntelPackageMCPContract` against the extracted binary. The [release workflow](.github/workflows/release.yml) tests both architectures on native macOS runners and requires the extracted binaries to report the tag version. [Contribution and tagging guidance](CONTRIBUTING.md)
+CI runs module verification, the offline Go suite, `go vet`, race detection, and an extracted-package check on four GitHub-hosted runners. The race detector requires a C toolchain, such as Xcode Command Line Tools on macOS. [CI workflow](.github/workflows/ci.yml)
+
+| CI job | Runner |
+| --- | --- |
+| `intel-macos` | `macos-15-intel` |
+| `Go checks (macOS Apple Silicon (arm64))` | `macos-15` |
+| `Go checks (Ubuntu x64)` | `ubuntu-24.04` |
+| `Go checks (Ubuntu arm64)` | `ubuntu-24.04-arm` |
+
+The Intel job also builds twice, compares archive hashes and extracted trees, and runs `TestIntelPackageMCPContract` against an extracted binary. The release workflow builds and tests on the same native platforms and checks each packaged executable against the exact tag version. These jobs cover the offline core and packaging. The local Swift and XCTest runner verifies approved code on macOS or in a disposable iOS Simulator under an enforced network policy. Live provider and host pilots have their own qualification records. [Release workflow](.github/workflows/release.yml) · [Swift and XCTest runner](docs/local-swift.md) · [Goal ledger](docs/goal-status.md)
+
+For local builds, run `make dist` for Intel macOS or `make dist DIST_ARCH=arm64` for Apple Silicon. Use `make dist DIST_OS=linux` for Linux amd64 and `make dist DIST_OS=linux DIST_ARCH=arm64` for Linux arm64. [Contribution and tagging guidance](CONTRIBUTING.md)
 
 ## License and attribution
 

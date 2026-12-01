@@ -4,6 +4,7 @@
 package mcpserver
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 )
 
 func TestCLIBillingAdmission(t *testing.T) {
+	const admissionTimeout = 30 * time.Second
 	root, brief := profileFixtureRepo(t)
 	for _, tc := range []struct{ name, provider, profile, policy, account, reason string }{
 		{"metered_codex", "codex", "quality", "METERED_API", "", "ZERO_COST_UNVERIFIED"},
@@ -64,7 +66,11 @@ func TestCLIBillingAdmission(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer e.Close()
+			defer func() {
+				if err := e.Close(); err != nil {
+					t.Errorf("close billing admission engine: %v", err)
+				}
+			}()
 			session := connectRoutingServer(t, e, cfg, reg)
 			for _, target := range []string{"auto", tc.provider} {
 				args := map[string]any{"repo_id": "demo", "request_id": target, "task": "Inspect the brief", "allowed_paths": []string{brief}, "mode": "read_only", "data_class": "synthetic", "deadline_seconds": 900, "routing_profile": tc.profile, "execution_mode": "async", "target": target}
@@ -76,9 +82,17 @@ func TestCLIBillingAdmission(t *testing.T) {
 				if !ok {
 					t.Fatal(out)
 				}
-				job, err := e.Wait(t.Context(), id, 5*time.Second)
-				if err != nil || job.Reason != tc.reason || len(job.Attempts) != 0 || out["route_decision"] != nil {
-					t.Errorf("%s: reason %s, attempts %d, initial %v, err %v", target, job.Reason, len(job.Attempts), out["route_decision"], err)
+				waitBudget := admissionTimeout
+				if deadline, ok := t.Deadline(); ok {
+					waitBudget = min(waitBudget, time.Until(deadline)-time.Second)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), waitBudget)
+				// Wait may return a nonterminal job with nil error on timeout.
+				job, err := e.Wait(ctx, id, admissionTimeout)
+				cancel()
+				if err != nil || job.Status != model.Blocked || job.Reason != tc.reason || len(job.Attempts) != 0 || out["route_decision"] != nil {
+					t.Errorf("target %s job %s returned status %q, reason %q, %d attempts, initial route %v, wait error %v (want %q, reason %q, zero attempts, no initial route)",
+						target, id, job.Status, job.Reason, len(job.Attempts), out["route_decision"], err, model.Blocked, tc.reason)
 				}
 			}
 			if _, err := os.Stat(marker); !os.IsNotExist(err) {

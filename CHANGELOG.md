@@ -2,7 +2,8 @@
 
 ## 0.7.0
 
-- Added GitHub release packaging for Intel and Apple Silicon macOS with a shared SHA-256 manifest and dependency notices.
+- Added GitHub release archives for macOS and Linux on amd64 and arm64, with a single verified SHA-256 manifest and upstream license notices.
+- Expanded native CI to Apple Silicon macOS and Ubuntu on amd64 and arm64.
 - Added repository routing presets, one-job overrides and a local operator panel. The MCP routing audit exposes the initial choice and actual attempts.
 - Returned JSON text alongside structured MCP tool results for clients that read text content.
 - Standardized new AGY routing and quota records on the `agy` provider ID and preserved historical records.

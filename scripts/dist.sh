@@ -5,12 +5,17 @@
 set -eu
 umask 022
 arch=${1-amd64}
+target_os=${2-darwin}
 case "$arch" in
     amd64|arm64) ;;
-    *) printf 'Unsupported macOS architecture %s. Expected amd64 or arm64.\n' "$arch" >&2; exit 1 ;;
+    *) printf 'Unsupported architecture %s. Expected amd64 or arm64.\n' "$arch" >&2; exit 1 ;;
 esac
-export GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 GOWORK=off
-name=ahenk-darwin-$arch
+case "$target_os" in
+    darwin|linux) ;;
+    *) printf 'Unsupported OS %s. Expected darwin or linux.\n' "$target_os" >&2; exit 1 ;;
+esac
+export GOOS="$target_os" GOARCH="$arch" CGO_ENABLED=0 GOWORK=off
+name=ahenk-$target_os-$arch
 
 # Stage beside the final archive so a failed build cannot replace it.
 test ! -L dist
@@ -68,8 +73,13 @@ TZ=UTC find "$release" -exec touch -t 202601010000 {} +
     cd "$work"
     find "$name" -print > files
     LC_ALL=C sort files > sorted-files
-    COPYFILE_DISABLE=1 tar -cf archive.tar --format ustar --uid 0 --gid 0 \
-        --uname root --gname wheel --no-recursion -T sorted-files
+    # Use the host tar's flags, even when building for a different target OS.
+    if tar --version | grep -q 'GNU tar'; then
+        set -- --owner=root:0 --group=wheel:0
+    else
+        set -- --uid 0 --gid 0 --uname root --gname wheel
+    fi
+    COPYFILE_DISABLE=1 tar -cf archive.tar --format ustar "$@" --no-recursion -T sorted-files
 )
 gzip -n -c "$work/archive.tar" > "$work/archive.tar.gz"
 mv -f "$work/archive.tar.gz" "dist/$name.tar.gz"
