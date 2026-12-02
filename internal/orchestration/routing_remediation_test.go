@@ -242,6 +242,57 @@ func breakerSQL(t *testing.T, e *Engine) *sql.DB {
 	return db
 }
 
+func TestOpenCodeGenericFreeLimitStaysOnModel(t *testing.T) {
+	for _, scenario := range []string{"live", "legacy replay", "legacy collection"} {
+		t.Run(scenario, func(t *testing.T) {
+			e, limited, _ := breakerFixture(t)
+			limited.ProviderRateLimitScope = ""
+			limited.ProviderReason = "provider.free-limit"
+			if scenario == "live" {
+				e.mu.Lock()
+				e.rememberOpenCodeHealth(&limited)
+				e.mu.Unlock()
+				if limited.OpenCodeCircuit != nil {
+					t.Error("generic limit recorded a shared breaker transition")
+				}
+			} else {
+				until := limited.FinishedAt.Add(2 * time.Minute)
+				limited.RetryAt = &until
+				limited.OpenCodeCircuit = &model.OpenCodeCircuitDecision{Sequence: 1, Until: &until}
+				insertTestJob(t, e, model.Job{ID: "legacy", RepoID: "test-repo", Status: model.Failed, CreatedAt: time.Now(), Attempts: []model.Attempt{limited}})
+				if err := e.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "legacy collection" {
+					if err := e.db.Delete("legacy"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				restarted, err := New(e.cfg, e.db, e.reg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer restarted.Close()
+				e = restarted
+			}
+			if got := e.cb.State("opencode"); got != CircuitClosed {
+				t.Errorf("generic limit changed shared breaker to %s", got)
+			}
+			e.mu.Lock()
+			now := time.Now()
+			scope, gate := e.openCodeGate(model.Capability{Provider: "opencode", Model: limited.Model}, now)
+			other, _ := e.openCodeGate(model.Capability{Provider: "opencode", Model: "opencode/another-free-model"}, now)
+			e.mu.Unlock()
+			if scenario != "legacy collection" && (scope != "model" || !gate.until.Equal(*limited.RetryAt)) {
+				t.Errorf("limited model gate = %q until %v, want model until %v", scope, gate.until, limited.RetryAt)
+			}
+			if other != "" {
+				t.Errorf("other free model unexpectedly gated: %s", other)
+			}
+		})
+	}
+}
+
 func TestOpenCodeBreakerReplayPreservesAcceptedTransitions(t *testing.T) {
 	for _, scenario := range []string{"ordinary overlap", "accepted recovery", "late rejected 429", "legacy 429"} {
 		t.Run(scenario, func(t *testing.T) {

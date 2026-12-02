@@ -27,7 +27,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && slices.Contains([]string{"serve", "routing", "readiness", "m1-request", "_supervise_fixture", "_fixture_worker", "_supervise_go_check"}, os.Args[1]) {
+	if len(os.Args) > 1 && slices.Contains([]string{"help", "--help", "-h", "serve", "routing", "readiness", "m1-request", "_supervise_fixture", "_fixture_worker", "_supervise_go_check"}, os.Args[1]) {
 		main()
 		os.Exit(0)
 	}
@@ -1294,6 +1294,26 @@ func TestUsageListsPublicCommands(t *testing.T) {
 		if !strings.Contains(err.Error(), "ahenk "+command) {
 			t.Errorf("usage omits %q: %v", command, err)
 		}
+	}
+}
+
+func TestCLIHelpExitsSuccessfully(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"help"}, "ahenk serve --stdio --config FILE"},
+		{[]string{"--help"}, "ahenk serve --stdio --config FILE"},
+		{[]string{"-h"}, "ahenk serve --stdio --config FILE"},
+		{[]string{"serve", "--help"}, "-config"},
+		{[]string{"readiness", "-h"}, "-config"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			out, err := exec.CommandContext(t.Context(), os.Args[0], tc.args...).CombinedOutput()
+			if err != nil || !strings.Contains(string(out), tc.want) || strings.Contains(string(out), "ahenk:") {
+				t.Fatalf("expected successful usage output containing %q, got %v: %s", tc.want, err, out)
+			}
+		})
 	}
 }
 

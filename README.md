@@ -1,8 +1,10 @@
 # Ahenk MCP
 
-Ahenk MCP lets a local client such as Codex or Claude Code delegate scoped tasks to multiple AI providers over MCP. It queues jobs, routes them by quota and repository policy, and returns results with a reviewable audit trail.
+Ahenk MCP is a local Model Context Protocol server for delegating scoped tasks from Codex, Claude Code, and other MCP clients. It queues jobs, routes them by quota and repository policy, and returns results with a reviewable audit trail.
 
 [CI](https://github.com/faoztas/ahenk-mcp/actions/workflows/ci.yml) · [Releases](https://github.com/faoztas/ahenk-mcp/releases) · [Apache-2.0](LICENSE)
+
+[Install](#requirements-and-installation) · [Try the offline fixture](#try-the-offline-fixture) · [Connect an MCP client](#connect-codex-or-claude-code) · [Get help](#support-and-contributing)
 
 ## Requirements and installation
 
@@ -17,12 +19,12 @@ The current source version is `0.7.0`. The tag-triggered release workflow builds
 
 ### Install the prebuilt binary
 
-Run this in a native macOS or Linux terminal. It uses `curl` and `tar` on both platforms, with `shasum` on macOS and `sha256sum` on Linux. Set `tag` to a published release that lists your archive. The script verifies the checksum and the executable's version and platform before installing to `~/.local/bin`. No Go toolchain is required. [GitHub Releases](https://github.com/faoztas/ahenk-mcp/releases)
+Run this in a native macOS or Linux terminal. It uses `curl` and `tar` on both platforms, with `shasum` on macOS and `sha256sum` on Linux. Set `AHENK_TAG` to a published tag that includes your archive and `SHA256SUMS.txt`. Use the [source build](#build-from-source) while those assets are pending. The script verifies the checksum and the executable's version and platform before installing to `~/.local/bin`. Prebuilt installation works without Go. [GitHub Releases](https://github.com/faoztas/ahenk-mcp/releases)
 
 ```sh
 (
   set -eu
-  tag=v0.7.0
+  tag="${AHENK_TAG:?Set AHENK_TAG to a published release tag}"
   case "$(uname -s)" in
     Darwin) os=darwin ;;
     Linux) os=linux ;;
@@ -52,9 +54,13 @@ Run this in a native macOS or Linux terminal. It uses `curl` and `tar` on both p
   tar -xzf "$archive"
   version="$("./$package/ahenk" --version)"
   test "$version" = "ahenk ${tag#v} $os/$arch"
-  mkdir -p "$HOME/.local/bin"
-  install -m 0755 "$package/ahenk" "$HOME/.local/bin/ahenk"
-  "$HOME/.local/bin/ahenk" --version
+  bin_dir="$HOME/.local/bin"
+  mkdir -p "$bin_dir"
+  staged="$(mktemp "$bin_dir/.ahenk.XXXXXXXX")"
+  trap 'rm -f "$staged"; rm -rf "$downloads"' EXIT
+  install -m 0755 "$package/ahenk" "$staged"
+  mv -f "$staged" "$bin_dir/ahenk"
+  "$bin_dir/ahenk" --version
 )
 ```
 
@@ -110,9 +116,9 @@ bin/ahenk --version
 
 ## Connect Codex or Claude Code
 
-Replace the placeholders in each client example with the same absolute path to the Ahenk binary and the same absolute path to your local `ahenk.json`. The JSON file's `state_dir` is shared by both clients. Keep each path as one string, including any spaces. Both clients launch the executable directly and pass each array element as one argument.
+Replace the placeholders in each client example with the same absolute path to the Ahenk binary and the same absolute path to your local `ahenk.json`. Both clients use the same `state_dir` from that configuration. Ahenk uses local stdio, with JSON-RPC on standard output and diagnostics on standard error. The client launches the executable and passes each array element as one argument. Keep each path as one string, including any spaces.
 
-- **Codex.** Add the example table to `~/.codex/config.toml` or a trusted project's `.codex/config.toml`, then reconnect the server. [Codex example](examples/codex-ahenk.toml) · [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=app#configure-with-configtoml)
+- **Codex CLI and ChatGPT desktop.** Use `~/.codex/config.toml` for a shared installation or a trusted project's `.codex/config.toml` for project-specific settings. Reconnect after changing the configuration. The example uses Codex's `writes` approval mode. Ahenk advertises read-only MCP annotations for discovery and result queries. [Codex example](examples/codex-ahenk.toml) · [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=app#configure-with-configtoml)
 - **Claude Code.** Save the example as `.mcp.json` at the project root, or merge `mcpServers.ahenk` into the existing file. Start Claude Code interactively, review the command and config path, then approve the project server when prompted. Keep the edited copy with local paths private. [Claude Code example](examples/claude-ahenk.mcp.json) · [Claude Code project servers](https://code.claude.com/docs/en/mcp#project-scope)
 
 For a Gemini or OpenCode host pilot, register a stdio server named `ahenk` using the same executable and four arguments shown in the client examples. In each host, select the delegation tool exposed by that Ahenk server.
@@ -207,11 +213,15 @@ For a synthetic read-only pilot with the installed OpenCode App binary, add this
 
 The provider’s optional `expected_binary_sha256` setting (also accepted as `binary_sha256`) enforces an exact operator pin. With an empty or omitted pin, discovery records the trusted executable’s observed SHA-256 and version when available. An update during a session requires rediscovery.
 
-An empty model opts into discovery across the public and isolated local catalogs. To restrict discovery to one exact model, set its full `opencode/<model>` ID. For a cold catalog, call `list_capabilities` with `{"repo_id":"demo","provider":"opencode","refresh_catalog":true,"include_quota":true}`, substituting the registered repository ID. This refresh reads metadata only. Select an available route from that response. The public and isolated local catalogs must agree on explicit zero prices for input, output, cache reads and cache writes. A missing price leaves eligibility unverified. Numeric quota remaining stays `UNKNOWN` without a measurement. The current native pilot scope is synthetic read-only. Writer, child and private-source acceptance require separate evidence.
+Leave `model` empty to list the current OpenCode Free text models admitted from the public catalog and the installed OpenCode server's model inventory. To restrict discovery to one exact model, set its full `opencode/<model>` ID. Call `list_capabilities` with `{"repo_id":"demo","provider":"opencode","refresh_catalog":true,"include_quota":true}`, substituting the registered repository ID. If you only know the project's absolute working directory, pass it as `cwd` and omit `repo_id`. Ahenk looks up the existing registration and returns its ID. The refresh reads metadata and the available routes follow catalog changes.
+
+When OpenCode's catalog is unverified and the repository allows OpenCode, a scoped capability lookup includes `next_action: "refresh_opencode_catalog"` and the arguments for a refresh. If an explicit refresh fails, the response suggests checking catalog access. Repository lookup and missing-result errors include the server version and binary digest so clients can check which Ahenk instance handled the request.
+
+The anonymous text route requires explicit zero prices for input, output, and cache reads. The catalog can omit cache-write pricing where the model does not offer it. An advertised cache-write price must be zero. OpenCode Free uses catalog evidence and observed provider cooldowns. Its numeric quota stays `UNKNOWN`, and it works without CodexBar. The current native scope is synthetic read-only. Writer, child, and private-source acceptance require separate evidence.
 
 ## Quota-aware routing
 
-Use `list_capabilities` with `include_quota: true` to see known, stale, and unknown windows. Routing uses fresh, matched measurements, keeps Antigravity model families separate, and uses the weekly window for Codex controller capacity. OpenCode numeric capacity remains `UNKNOWN` without measurement. Rate limits, access failures, and transient errors are scoped to the exact account, model, and transport unless the provider explicitly asserts a shared scope. Persisted cooldowns honor valid provider retry hints. Newer verified success on the same route supersedes an older gate across restarts. An eligible alternate route can run independently. M1 receivers are limited to exact OpenCode routes with local smoke and recovery evidence.
+Use `list_capabilities` with `include_quota: true` to see known, stale, and unknown windows. Routing uses fresh, matched measurements, keeps Antigravity model families separate, and uses the weekly window for Codex controller capacity. OpenCode Free has no numeric balance. An unscoped `provider.free-limit` response starts a cooldown for the affected model on that route. Other models remain eligible unless the provider explicitly reports a shared scope. Persisted cooldowns honor valid provider retry hints. Newer verified success on the same route supersedes an older gate across restarts. M1 receivers are limited to exact OpenCode routes with local smoke and recovery evidence.
 
 A standalone synthetic read-only `delegate_task` can set `opencode_recheck:true` with `preferred_provider:"opencode"` and an exact native Free `preferred_model`. It runs a fixed marker prompt at most once for a suspicious unscoped native 429. Active explicit scopes remain gated. `list_capabilities` reports effective `retry_at` separately from any provider-reported absolute `reset_at` and leaves live marker probes to explicit recheck tasks.
 
@@ -281,7 +291,7 @@ A batch can order jobs with `depends_on` and pass a verified predecessor's `diff
 
 For a high-level synthetic objective, add `"decompose": true` to `delegate_task`. Ahenk selects a planning-qualified model, validates a graph of one to eight steps, and routes the steps through the same scheduler. The planner cannot change approved paths, provider eligibility, checks, or execution permissions. For patch jobs, a single implementation step keeps the original acceptance criteria. Critical changes and repositories that require review must include a separate reviewer that receives the verified diff. Inspect the parent’s route for the plan hash and retrieve diffs, checks and verdicts from its child jobs.
 
-One stdio process owns each state directory. Additional clients connect to that owner over a local Unix socket when the executable hash, loaded configuration and model audit match. An incompatible connection reports `state_busy` with `next_action` set to `reconnect_after_owner_exits`. After staging a new binary, compare its digest from `shasum -a 256` on macOS or `sha256sum` on Linux with `binary_sha256` from the host’s `list_capabilities` call for the registered repo. If the digest differs or `scheduler_status` is `state_busy`, let active work finish, close the pilot MCP connections, then reconnect with the same config and state. Verify the expected digest and `active` status before submitting. Replay an existing request with identical input and check its job ID and attempt count. Dynamically registered repositories need registration again after owner restart. On shutdown, Ahenk stops workers. A later connection can resume an eligible job against its original snapshot and deadline. A missing worker lease or cleanup marker quarantines the attempt and can block dispatch.
+One stdio process owns each state directory. Additional clients connect to that owner over a local Unix socket when the executable hash, loaded configuration and model audit match. An incompatible connection reports `state_busy` with `next_action` set to `reconnect_after_owner_exits`. After staging a new binary, compare its digest from `shasum -a 256` on macOS or `sha256sum` on Linux with `binary_sha256` from the host’s `list_capabilities` call for the registered repo. If the digest differs or `scheduler_status` is `state_busy`, let active work finish, close the pilot MCP connections, then reconnect with the same config and state. Verify the expected digest and `active` status before submitting. After a transport error, reconnect to the same state and inspect the existing job. To verify replay, send the identical input and request ID and check the returned job ID and attempt count. A job-status read alone shows the stored state. Dynamically registered repositories need registration again after owner restart. On shutdown, Ahenk stops workers. A later connection can resume an eligible job against its original snapshot and deadline. A missing worker lease or cleanup marker quarantines the attempt and can block dispatch.
 
 ### Trusted-local synthetic Go tasks
 
@@ -305,7 +315,7 @@ The offline core, a synthetic AGY-to-OpenCode M1 batch, and automatic AGY decomp
 
 `ahenk readiness --config FILE` reads local state without initiating provider calls. It reports `OFFLINE_CORE_READY`, `AGY_LIVE_READY`, `OPENCODE_LIVE_READY`, and `MULTI_PROVIDER_LIVE_READY` separately. Individual live readiness uses a controlled synthetic `read_only` task with a `readiness` acceptance item of the form `Return exactly ahenk-ready-<unique-marker>`. The marker suffix must be 8–64 ASCII letters, digits, underscores, or hyphens. Multi-provider readiness additionally requires a verified diff handoff in a `distinct_provider` batch.
 
-For diagnostics, start with `ahenk --version` and `ahenk readiness --config FILE`. From the MCP host, `list_capabilities` reports `binary_sha256`, `scheduler_status`, and eligible routes for the specified repository. For a submitted job, `get_routing_audit` reports the initial route and actual attempts. Use the provider probes in [Configuration and security](#configuration-and-security) to check a configured worker.
+Use `ahenk --help` for the command list or `ahenk serve --help` for server options. For diagnostics, start with `ahenk --version` and `ahenk readiness --config FILE`. From the MCP host, `list_capabilities` reports `binary_sha256`, `scheduler_status`, and eligible routes for the specified repository. For a submitted job, `get_routing_audit` reports the initial route and actual attempts. Use the provider probes in [Configuration and security](#configuration-and-security) to check a configured worker.
 
 ## Development and testing
 
@@ -328,6 +338,12 @@ CI runs module verification, the offline Go suite, `go vet`, race detection, and
 The Intel job also builds twice, compares archive hashes and extracted trees, and runs `TestIntelPackageMCPContract` against an extracted binary. The release workflow builds and tests on the same native platforms and checks each packaged executable against the exact tag version. These jobs cover the offline core and packaging. The local Swift and XCTest runner verifies approved code on macOS or in a disposable iOS Simulator under an enforced network policy. Live provider and host pilots have their own qualification records. [Release workflow](.github/workflows/release.yml) · [Swift and XCTest runner](docs/local-swift.md) · [Goal ledger](docs/goal-status.md)
 
 For local builds, run `make dist` for Intel macOS or `make dist DIST_ARCH=arm64` for Apple Silicon. Use `make dist DIST_OS=linux` for Linux amd64 and `make dist DIST_OS=linux DIST_ARCH=arm64` for Linux arm64. [Contribution and tagging guidance](CONTRIBUTING.md)
+
+## Support and contributing
+
+For setup or behavior questions, check [Status and limitations](#status-and-limitations) and [Configuration and security](#configuration-and-security). Report reproducible bugs through [GitHub Issues](https://github.com/faoztas/ahenk-mcp/issues/new/choose) with a synthetic example and redacted diagnostics. Use the private reporting process for vulnerabilities. [Security policy](SECURITY.md)
+
+Read the [contribution guide](CONTRIBUTING.md) before opening a pull request. The [code of conduct](CODE_OF_CONDUCT.md) applies to participation in the project. The [changelog](CHANGELOG.md) lists release changes.
 
 ## License and attribution
 

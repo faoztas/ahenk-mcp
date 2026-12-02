@@ -140,6 +140,45 @@ func TestServer_ToolsList_SubagentDescriptions(t *testing.T) {
 	}
 }
 
+func TestServer_ToolsList_ReadOnlyHints(t *testing.T) {
+	session, _, _, _ := setupTestServer(t)
+	list, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string]bool{
+		"wait_jobs":                   true,
+		"get_job_status":              true,
+		"list_jobs":                   true,
+		"get_job_result":              true,
+		"list_capabilities":           true,
+		"get_provider_quotas":         true,
+		"get_active_circuit_breakers": true,
+		"get_routing_audit":           true,
+		"delegate_task":               false,
+		"spawn_subagent":              false,
+		"delegate_batch":              false,
+		"cancel_job":                  false,
+		"resume_job":                  false,
+	}
+	for _, tool := range list.Tools {
+		readOnly, ok := want[tool.Name]
+		if !ok {
+			t.Errorf("unexpected tool %q", tool.Name)
+			continue
+		}
+		got := tool.Annotations != nil && tool.Annotations.ReadOnlyHint
+		if got != readOnly {
+			t.Errorf("%s readOnlyHint = %t, want %t", tool.Name, got, readOnly)
+		}
+		delete(want, tool.Name)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing tools: %v", want)
+	}
+}
+
 func TestServer_AllowUnknownFields(t *testing.T) {
 	session, _, _, _ := setupTestServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -28,15 +28,13 @@ import (
 
 func main() {
 	syscall.Umask(0077)
-	if err := run(os.Args[1:]); err != nil {
+	if err := run(os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, "ahenk:", err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string) error {
-	if len(args) == 0 {
-		return errors.New(`usage:
+const usage = `usage:
   ahenk serve --stdio --config FILE
   ahenk readiness --config FILE
   ahenk routing {get,set,reset} --config FILE --repo ID [PROFILE]
@@ -51,9 +49,17 @@ func run(args []string) error {
   ahenk probe-opencode-catalog [--longcat|--public]
   ahenk import-opencode-cooldown --config FILE --from-state DIR
   ahenk decode-quota --provider ID
-  ahenk version`)
+  ahenk version
+  ahenk --help`
+
+func run(args []string) error {
+	if len(args) == 0 {
+		return errors.New(usage)
 	}
 	switch args[0] {
+	case "help", "--help", "-h":
+		_, err := fmt.Fprintln(os.Stdout, usage)
+		return err
 	case "local-test":
 		return localTest(args[1:])
 	case "_supervise_local_swift":

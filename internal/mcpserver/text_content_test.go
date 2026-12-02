@@ -57,7 +57,7 @@ func requireInternalResult(t *testing.T, r *mcp.CallToolResult) {
 func TestTextContentMarshalFailure(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "fixture", Version: "1"}, nil)
 	for name, value := range map[string]any{"unsupported": make(chan int), "marshaler": failingTextValue{}} {
-		add(server, nil, name, "fixture", true, func(context.Context, listInput) (response, error) {
+		add(server, nil, name, "fixture", toolDiagnostic, func(context.Context, listInput) (response, error) {
 			return response{"job_id": "private-fixture", "value": value}, nil
 		})
 	}

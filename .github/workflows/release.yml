@@ -54,6 +54,9 @@ jobs:
       - run: go mod verify
       - name: Test, including offline MCP smoke
         run: go test -mod=readonly ./...
+      - run: go vet -mod=readonly ./...
+      - name: Race detector
+        run: CGO_ENABLED=1 go test -mod=readonly -race ./...
       - name: Verify the packaged binary and tag version
         run: |
           set -euo pipefail
@@ -74,10 +77,15 @@ jobs:
             printf 'Tag %s expects %s. The packaged binary reports %s.\n' "$GITHUB_REF_NAME" "$expected" "$version" >&2
             exit 1
           fi
+          "$binary" --help > "$smoke/help.txt"
+          test -s "$smoke/help.txt"
+
+          cp "$archive" "$smoke/first.tar.gz"
+          make dist
+          cmp "$smoke/first.tar.gz" "$archive"
 
           if [[ "$DIST_OS/$DIST_ARCH" == darwin/amd64 ]]; then
-            first_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
-            make dist
+            first_sha="$(shasum -a 256 "$smoke/first.tar.gz" | awk '{print $1}')"
             second_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
             AHENK_PACKAGE_BINARY="$binary" \
               AHENK_PACKAGE_SOURCE_SHA="$(git rev-parse HEAD)" \

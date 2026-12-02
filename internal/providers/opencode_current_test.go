@@ -56,9 +56,65 @@ func TestOpenCodeFreeCatalogRotation(t *testing.T) {
 			t.Fatalf("pin widened: %d", n)
 		}
 	}
-	for _, change := range [][2]string{{`"type":"chat"`, `"type":"chat","status":"deprecated"`}, {`,"write":0`, ""}, {`"write":0`, `"write":1e-999`}, {`"text":{`, `"hour":1,"text":{`}, {`"base_url":`, `"headers":{"x":"altered"},"base_url":`}, {`openai/v1`, `other/v1`}, {`@opencode/ai/providers/openai-compatible`, `@evil/other`}} {
+	for _, change := range [][2]string{{`"type":"chat"`, `"type":"chat","status":"deprecated"`}, {`"read":0,`, ""}, {`"write":0`, `"write":1e-999`}, {`"text":{`, `"hour":1,"text":{`}, {`"base_url":`, `"headers":{"x":"altered"},"base_url":`}, {`openai/v1`, `other/v1`}, {`@opencode/ai/providers/openai-compatible`, `@evil/other`}} {
 		if got := fixtureRoutes(t, strings.Replace(publicFixture, change[0], change[1], 1), localFixture, ""); len(got) != 0 {
 			t.Errorf("accepted public change %s", change[1])
+		}
+	}
+}
+
+func TestOpenCodeFreeCatalogWithoutCacheWrite(t *testing.T) {
+	public := strings.ReplaceAll(publicFixture, "candidate", "seaglass-alpha-free")
+	public = strings.Replace(public, `"base_url":`, `"compatibility":{"reasoning_field":"reasoning_content"},"base_url":`, 1)
+	local := strings.ReplaceAll(localFixture, "candidate", "seaglass-alpha-free")
+	local = strings.Replace(local, `"enabled":true`, `"enabled":true,"compatibility":{"reasoningField":"reasoning_content"}`, 1)
+	withoutWrite := strings.Replace(public, `,"write":0`, "", 1)
+	routes := fixtureRoutes(t, withoutWrite, local, "opencode/seaglass-alpha-free")
+	if len(routes) != 1 || routes[0].Model != "opencode/seaglass-alpha-free" || !FreeRouteIdentity(routes[0]) {
+		t.Fatalf("missing exact anonymous route: %+v", routes)
+	}
+	old := fixtureRoutes(t, public, local, "opencode/seaglass-alpha-free")
+	if len(old) != 1 || routes[0].OpenCodeCatalogSHA256 == old[0].OpenCodeCatalogSHA256 {
+		t.Fatal("distinct public pricing shapes must have distinct catalog hashes")
+	}
+	if len(fixtureRoutes(t, withoutWrite, strings.Replace(local, `,"write":0`, "", 1), "")) != 0 {
+		t.Fatal("admitted incomplete installed price metadata")
+	}
+}
+
+func TestOpenCodeCatalogCanonicalIDDoesNotChangeRouting(t *testing.T) {
+	public := strings.Replace(publicFixture, `"type":"chat"`, `"type":"chat","canonical_id":"owner/model"`, 1)
+	got := fixtureRoutes(t, public, localFixture, "opencode/candidate")
+	want := fixtureRoutes(t, publicFixture, localFixture, "opencode/candidate")
+	if len(got) != 1 || got[0].Model != want[0].Model || got[0].OpenCodeCatalogSHA256 != want[0].OpenCodeCatalogSHA256 {
+		t.Fatalf("descriptive canonical ID changed the admitted route: %+v", got)
+	}
+	if len(fixtureRoutes(t, public, localFixture, "opencode/owner/model")) != 0 {
+		t.Fatal("selected the descriptive canonical ID")
+	}
+}
+
+func TestOpenCodeCatalogRejectsMalformedOrPaidPricing(t *testing.T) {
+	var catalog struct {
+		OpenCode struct{ Models map[string]json.RawMessage }
+	}
+	if err := json.Unmarshal([]byte(publicFixture), &catalog); err != nil {
+		t.Fatal(err)
+	}
+	public := string(catalog.OpenCode.Models["candidate"])
+	for _, change := range [][2]string{
+		{`"price":0,"cache"`, `"price":1e-999,"cache"`},
+		{`"output":{"price":0}`, `"output":{"price":null}`},
+		{`"read":0,"write":0`, `"write":0`},
+		{`"write":0`, `"write":null`},
+		{`"write":0`, `"write":"0"`},
+		{`"write":0`, `"write":-0`},
+		{`"write":0`, `"write":1,"write":0`},
+		{`"write":0`, `"write":0,"Write":1`},
+		{`"read":0,"write":0`, `"read":0,"other":0`},
+	} {
+		if entry := projectCurrentEntry("candidate", []byte(strings.Replace(public, change[0], change[1], 1))); entry != nil {
+			t.Errorf("admitted public price change %s", change[1])
 		}
 	}
 }
@@ -88,7 +144,9 @@ func TestOpenCodeInstalledNative(t *testing.T) {
 	defer cancel()
 	cfg := model.ProviderConfig{ID: "opencode", Path: openCodePath, EnableSynthetic: true, OpenCodeTransport: model.OpenCodeNativeReadAsk}
 	if mode == "offline" {
-		fixture := strings.ReplaceAll(publicFixture, "candidate", "big-pickle")
+		const id = "seaglass-alpha-free"
+		fixture := strings.ReplaceAll(publicFixture, "candidate", id)
+		fixture = strings.Replace(fixture, `,"write":0`, "", 1)
 		fixture = strings.Replace(fixture, `"base_url":`, `"compatibility":{"reasoning_field":"reasoning_content"},"base_url":`, 1)
 		s, err := currentOpenCodeCatalog([]byte(fixture))
 		if err != nil {
@@ -101,10 +159,10 @@ func TestOpenCodeInstalledNative(t *testing.T) {
 		binary := openCodeBinary{path: cfg.Path, fingerprint: fp, version: observedBinaryVersion(ctx, cfg.Path)}
 		err = withCurrentOpenCode(ctx, t.TempDir(), binary, s, func(o openCodeRuntime, local []openCodeCatalogModel) error {
 			routes := s.routes(binary, local, []model.ProviderConfig{cfg})
-			if len(routes) != 1 {
-				t.Fatalf("expected isolated fixture route, got %d", len(routes))
+			if len(routes) != 1 || routes[0].Model != "opencode/"+id {
+				t.Fatalf("expected isolated SeaGlass route, got %+v", routes)
 			}
-			return o.verifyNative(ctx, local, "big-pickle", 2)
+			return o.verifyNative(ctx, local, id, 2)
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -275,7 +333,10 @@ func TestDynamicLongCatProjection(t *testing.T) {
 	if p, err := projectOpenCodeLongCatCatalog([]byte(body)); err != nil || len(p) == 0 {
 		t.Fatal("fresh zero-price projection:", err)
 	}
-	for _, invalid := range []string{strings.Replace(body, `"write":0`, `"write":1`, 1), strings.Replace(body, `,"write":0`, "", 1)} {
+	if p, err := projectOpenCodeLongCatCatalog([]byte(strings.Replace(body, `,"write":0`, "", 1))); err != nil || len(p) == 0 {
+		t.Fatal("fresh zero-price projection without upstream cache writes:", err)
+	}
+	for _, invalid := range []string{strings.Replace(body, `"write":0`, `"write":1`, 1), strings.Replace(body, `"read":0,`, "", 1)} {
 		if _, err := projectOpenCodeLongCatCatalog([]byte(invalid)); err == nil {
 			t.Error("unverified public price admitted")
 		}

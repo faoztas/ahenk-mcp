@@ -217,14 +217,9 @@ func openCodeScope(scope string) string {
 }
 
 func isOpenCodeSharedCircuitScope(a model.Attempt) bool {
-	if a.ProviderRateLimitScope == "model" || a.ProviderRateLimitScope == "session" {
-		return false
-	}
 	return a.ProviderRateLimitScope == "provider" ||
 		a.ProviderRateLimitScope == "pool" ||
-		a.ProviderRateLimitScope == "account" ||
-		a.ProviderRateLimitScope == "free-limit" ||
-		a.ProviderReason == "provider.free-limit"
+		a.ProviderRateLimitScope == "account"
 }
 
 // OpenCodeVerifiedSuccess is shared by dispatch and read-only diagnostics.

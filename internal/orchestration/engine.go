@@ -132,17 +132,21 @@ func newEngine(c model.Config, db *store.Store, reg providers.Registry, writer p
 		stop()
 		return nil, err
 	}
+	e.openCodeSequence = latest.Sequence
 	for i := range freeAttempts {
 		a := &freeAttempts[i]
 		e.openCodeHistory.Apply(a)
 		e.recordOpenCodeObservation(a)
-		// Only an accepted decision can change the shared breaker. Legacy
-		// observations continue to enforce their independent scoped gates.
-		if d := a.OpenCodeCircuit; d != nil && d.Sequence > latest.Sequence {
+		d := a.OpenCodeCircuit
+		if d == nil {
+			continue
+		}
+		e.openCodeSequence = max(e.openCodeSequence, d.Sequence)
+		// A generic free-limit reason can restore a model gate only.
+		if d.Sequence > latest.Sequence && (d.Until == nil || isOpenCodeSharedCircuitScope(*a)) {
 			latest = *d
 		}
 	}
-	e.openCodeSequence = latest.Sequence
 	if latest.Until != nil {
 		e.cb.cooldown["opencode"] = *latest.Until
 	}

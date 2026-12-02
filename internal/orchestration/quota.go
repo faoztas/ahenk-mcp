@@ -85,7 +85,9 @@ func (e *Engine) refreshQuotasAsync() {
 }
 
 func (e *Engine) Quota(provider string) []providers.Quota {
-	e.refreshQuotasAsync()
+	if provider != "opencode" {
+		e.refreshQuotasAsync()
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := time.Now().UTC()
@@ -188,7 +190,8 @@ func (e *Engine) barQuotaLocked(bar string, now time.Time) providers.Quota {
 	case providers.BarCodexBurst, providers.BarCodexWeekly:
 		provider = "codex"
 	case providers.BarOpenCodeFree:
-		provider = "opencode"
+		// OpenCode Free exposes cooldown evidence without a measured balance.
+		return providers.UnknownQuota("opencode")
 	}
 	return scopedQuota(e.quotas[provider], provider, now, func(q providers.Quota) bool {
 		return observerBucket(q.Bucket) == observerBucket(bar)

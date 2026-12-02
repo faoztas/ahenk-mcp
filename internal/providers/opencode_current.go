@@ -21,6 +21,7 @@ import (
 )
 
 const publicZeroPrice = `{"text":{"input":{"price":0,"cache":{"read":0,"write":0}},"output":{"price":0}}}`
+const publicZeroPriceNoCacheWrite = `{"text":{"input":{"price":0,"cache":{"read":0}},"output":{"price":0}}}`
 const localZeroPrice = `[{"input":0,"output":0,"cache":{"read":0,"write":0}}]`
 
 // Compare the complete pricing tree. Preserve number lexemes so even a tiny
@@ -115,6 +116,7 @@ func projectCurrentEntry(id string, body []byte) json.RawMessage {
 		Status      string `json:"status"`
 		Name        string `json:"name"`
 		Family      string `json:"family"`
+		CanonicalID string `json:"canonical_id"` // Descriptive metadata omitted from the projection.
 		Description string `json:"description"`
 		Knowledge   string `json:"knowledge"`
 		Released    string `json:"release_date"`
@@ -136,7 +138,7 @@ func projectCurrentEntry(id string, body []byte) json.RawMessage {
 	}
 	if strict.Unmarshal(body, &entry, strict.RejectUnknownMembers(true)) != nil ||
 		id != entry.ID || !model.ValidID(id) || entry.Type != "chat" || entry.Status != "" && entry.Status != "active" ||
-		!zeroPriceShape(entry.Cost, publicZeroPrice) || entry.Recommended != "chat-completions" || len(entry.API) != 1 ||
+		entry.Recommended != "chat-completions" || len(entry.API) != 1 ||
 		!slices.Contains(entry.Modalities.Input, "text") || !slices.Contains(entry.Modalities.Output, "text") ||
 		entry.Limit.Context <= 0 || entry.Limit.Output <= 0 {
 		return nil
@@ -157,6 +159,15 @@ func projectCurrentEntry(id string, body []byte) json.RawMessage {
 		route.Compatibility.ReasoningField != "" && route.Compatibility.ReasoningField != "reasoning_content" {
 		return nil
 	}
+	// The anonymous chat catalog omits the price when it does not offer cache
+	// writes. Preserve that omission in the projection and its route digest.
+	cost := publicZeroPrice
+	if !zeroPriceShape(entry.Cost, cost) {
+		cost = publicZeroPriceNoCacheWrite
+		if !zeroPriceShape(entry.Cost, cost) {
+			return nil
+		}
+	}
 	api := map[string]any{"base_url": openCodeNativeURL, "sdk": route.SDK}
 	if route.Compatibility.ReasoningField != "" {
 		api["compatibility"] = map[string]string{"reasoning_field": "reasoning_content"}
@@ -164,7 +175,7 @@ func projectCurrentEntry(id string, body []byte) json.RawMessage {
 	// The adapter sends only text. Never relay options, plugin settings, headers,
 	// tools, SDK module specifiers or request bodies supplied by the catalog.
 	projected, _ := json.Marshal(map[string]any{
-		"id": id, "name": id, "family": id, "type": "chat", "cost": json.RawMessage(publicZeroPrice),
+		"id": id, "name": id, "family": id, "type": "chat", "cost": json.RawMessage(cost),
 		"recommended_api": "chat-completions", "api": map[string]any{"chat-completions": api},
 		"release_date": entry.Released, "last_updated": entry.Updated, "knowledge": entry.Knowledge, "open_weights": entry.OpenWeights,
 		"limit": entry.Limit, "modalities": map[string]any{"input": []string{"text"}, "output": []string{"text"}},

@@ -373,7 +373,7 @@ func TestMCPRoutingEvidenceHistoricalRowsAndStatus(t *testing.T) {
 // unrecognized nonterminal job states before ordinary tool calls can read them.
 func TestHistoricalStatusMCPBoundary(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "fixture", Version: "1"}, nil)
-	add(server, nil, "fixture_status", "fixture", true, func(_ context.Context, in listInput) (response, error) {
+	add(server, nil, "fixture_status", "fixture", toolDiagnostic, func(_ context.Context, in listInput) (response, error) {
 		return response{
 			"job_id": "fixture", "status": in.Status,
 			"scheduler_status": "ready", "binary_sha256": "digest", "summary": "public summary",

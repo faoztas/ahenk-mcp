@@ -43,10 +43,13 @@ func readClientExample(t *testing.T, name string) clientExample {
 	if filepath.Ext(name) == ".toml" {
 		// The checked-in TOML example uses one table and JSON-compatible
 		// literals. Decode this subset without a client or TOML dependency.
-		pattern := regexp.MustCompile(`^\[mcp_servers\.ahenk\][ \t]*\r?\ncommand[ \t]*=[ \t]*("[^"\\\r\n]*")[ \t]*\r?\nargs[ \t]*=[ \t]*(\[[^\\\r\n]*\])[ \t]*$`)
+		pattern := regexp.MustCompile(`^\[mcp_servers\.ahenk\][ \t]*\r?\n` +
+			`command[ \t]*=[ \t]*("[^"\\\r\n]*")[ \t]*\r?\n` +
+			`args[ \t]*=[ \t]*(\[[^\\\r\n]*\])[ \t]*\r?\n` +
+			`default_tools_approval_mode[ \t]*=[ \t]*"writes"[ \t]*$`)
 		fields := pattern.FindSubmatch(bytes.Trim(data, " \t\r\n"))
 		if fields == nil {
-			t.Fatalf("%s must define command and args under [mcp_servers.ahenk]", name)
+			t.Fatalf("%s must define command, args, and writes approval mode under [mcp_servers.ahenk]", name)
 		}
 		if err := json.Unmarshal(fields[1], &example.Command); err != nil {
 			t.Fatalf("%s command: %v", name, err)

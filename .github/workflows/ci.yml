@@ -50,6 +50,8 @@ jobs:
           test -n "$first_sha"
           test "$first_sha" = "$second_sha"
           diff -qr "$smoke/first/$package" "$smoke/second/$package"
+          "$smoke/first/$package/ahenk" --help > "$smoke/help.txt"
+          test -s "$smoke/help.txt"
 
           AHENK_PACKAGE_BINARY="$smoke/first/$package/ahenk" \
             AHENK_PACKAGE_SOURCE_SHA="$source_sha" \
@@ -115,3 +117,5 @@ jobs:
             printf 'Expected an Ahenk version for %s/%s. The packaged binary reports %s.\n' "$DIST_OS" "$DIST_ARCH" "$version" >&2
             exit 1
           fi
+          "$smoke/$package/ahenk" --help > "$smoke/help.txt"
+          test -s "$smoke/help.txt"
