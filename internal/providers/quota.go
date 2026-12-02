@@ -139,7 +139,7 @@ func DecodeCodexBar(r io.Reader, requested string, now time.Time) ([]Quota, erro
 // binary against its codesign identity and hash allowlist.
 func decodeCodexBar(r io.Reader, requested, requestedSource, expectedAccount string, now time.Time) ([]Quota, error) {
 	switch requested {
-	case "codex", "antigravity", "copilot", "claude":
+	case "codex", "antigravity", "claude":
 	default:
 		return nil, errors.New("unsupported quota provider")
 	}
@@ -175,7 +175,7 @@ func decodeCodexBar(r io.Reader, requested, requestedSource, expectedAccount str
 		return []Quota{UnknownQuota(id)}, nil
 	}
 	accountMatch := "UNKNOWN"
-	oauthProviders := requested == "codex" || requested == "claude" || requested == "copilot"
+	oauthProviders := requested == "codex" || requested == "claude"
 	trustedSource := oauthProviders && requestedSource == "oauth" && row.Source == "oauth" ||
 		requested == "antigravity" && requestedSource == "cli" && (row.Source == "app" || row.Source == "cli")
 	if email := strings.ToLower(strings.TrimSpace(row.Usage.Identity.Email)); trustedSource && expectedAccount != "" &&
@@ -301,8 +301,6 @@ func FPTier(provider, modelID string) string {
 		return "free"
 	case "codex", "claude":
 		return "hard"
-	case "copilot":
-		return "cheap"
 	case "agy":
 		switch AGYModelFamily(modelID) {
 		case "gemini_argon":

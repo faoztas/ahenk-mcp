@@ -32,7 +32,6 @@ The statuses below record milestone acceptance on the builds and routes cited. T
 | G-026 Packaging and developer experience | DONE | Two Intel archives matched byte for byte. The extracted package passed clean-install MCP, fixture and diagnostic checks. [Evidence](milestones/m2b-agent-orchestration.md#alpha4-regression-and-installation) |
 | G-027 AGY ACP | DEFERRED | Evaluate as an experimental route using the same quota pool. |
 | G-029 Third local provider | DEFERRED | User approval and live local inference evidence are required. |
-| G-030 Copilot Student eligibility | DEFERRED | Keep disabled until Claude-only eligibility and cost policy are verified. |
 | G-031 Multi-client IPC | PARTIAL | On 26 November, two identical local Intel packages passed the extracted two-client, restart and cleanup test. Release qualification awaits full test, race, vet and module checks plus the extracted package test on the integrated revision in [Intel CI](../.github/workflows/ci.yml). |
 | G-032 Observability and dashboard | PARTIAL | Per-job status and routing audit expose the first choice and actual attempts. The local routing panel shows recent jobs for the selected repository and edits its preferences. Integrated operator diagnosis and a broader dashboard remain open. |
 | G-033 Open-source readiness | DONE | Apache-2.0, English text, public repository metadata, publication inventory and Intel macOS package verified. [Evidence](evidence/m2a-acceptance.md#open-source-readiness) |

@@ -164,26 +164,28 @@ func readCodexBar(ctx context.Context, provider string, agy model.ProviderConfig
 		}
 		return unknown(reason)
 	}
+	source, providerArg := "oauth", "codex"
+	switch provider {
+	case "codex":
+	case "claude":
+		source, providerArg = "oauth", provider
+	case "agy":
+		source, providerArg = "cli", "antigravity"
+	default:
+		return unknown("USAGE_UNSUPPORTED")
+	}
 	cliPath, _, _, err := verifyCodexBarBinary(ctx, observerPath, binarySHA256)
 	if err != nil {
 		return verificationFailure(err, "CODEXBAR_BINARY_UNVERIFIED")
 	}
-	source, providerArg := "oauth", "codex"
 	agyPath := ""
-	switch provider {
-	case "codex":
-	case "claude", "copilot":
-		source, providerArg = "oauth", provider
-	case "agy":
-		source, providerArg = "cli", "antigravity"
+	if provider == "agy" {
 		fp, err := verifyAGY(ctx, agy)
 		if err != nil {
 			return verificationFailure(err, "AGY_BINARY_UNVERIFIED")
 		}
 		agy.ExpectedBinarySHA256 = fp
 		agyPath = agy.Path
-	default:
-		return unknown("USAGE_UNSUPPORTED")
 	}
 	dir, err := os.MkdirTemp("", "ahenk-codexbar-")
 	if err != nil {

@@ -78,16 +78,11 @@ func TestDecodeCodexBar084CodexWindows(t *testing.T) {
 	}
 }
 
-func TestDecodeCodexBar084CopilotAndClaude(t *testing.T) {
+func TestDecodeCodexBar084Claude(t *testing.T) {
 	now := time.Date(2026, 11, 12, 9, 45, 0, 0, time.UTC)
-	// Copilot: the monthly premium window is fully consumed.
-	rows, err := decodeCodexBar(strings.NewReader(codexBar084Fixture(t, "codexbar_084_copilot.json")), "copilot", "oauth", "", now)
-	if err != nil || len(rows) != 1 || rows[0].State != "EXHAUSTED" || *rows[0].Remaining != 0 || rows[0].Provider != "copilot" {
-		t.Fatalf("wrong copilot windows: %+v %v", rows, err)
-	}
 	// Claude: session and weekly windows require an exact account binding.
 	account := model.Hash([]byte("fixture@example.invalid"))
-	rows, err = decodeCodexBar(strings.NewReader(codexBar084Fixture(t, "codexbar_084_claude.json")), "claude", "oauth", account, now)
+	rows, err := decodeCodexBar(strings.NewReader(codexBar084Fixture(t, "codexbar_084_claude.json")), "claude", "oauth", account, now)
 	if err != nil || len(rows) != 2 ||
 		rows[0].Bucket != "primary" || rows[0].Remaining == nil || *rows[0].Remaining != 77.5 ||
 		rows[1].Bucket != "secondary" || rows[1].Remaining == nil || *rows[1].Remaining != 91.7 || rows[1].Provider != "claude" {
@@ -104,7 +99,6 @@ func TestFPTierClassification(t *testing.T) {
 		{"agy", "claude-sonnet-4-6", "balanced"},
 		{"agy", "gemini-4-argon", "hard"},
 		{"codex", "gpt-5.4", "hard"},
-		{"copilot", "claude-gpt-5", "cheap"},
 	} {
 		if got := FPTier(tc.provider, tc.model); got != tc.tier {
 			t.Fatalf("FPTier(%s, %s) = %q, want %q", tc.provider, tc.model, got, tc.tier)

@@ -6,6 +6,7 @@ package orchestration
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -854,6 +855,18 @@ func TestQuotaObserverLeavesDisabledFixtureIntact(t *testing.T) {
 	got := e.quotas["codex"][0]
 	if got.Remaining == nil || *got.Remaining != 0 || !got.ObservedAt.Equal(now) {
 		t.Fatalf("failed read replaced verified sample: %+v", got)
+	}
+}
+
+func TestQuotaListsSupportedProviders(t *testing.T) {
+	e := Engine{}
+	var got []string
+	for _, row := range e.Quota("") {
+		got = append(got, row.Provider)
+	}
+	want := []string{"codex", "agy", "opencode", "claude"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("quota providers = %v, want %v", got, want)
 	}
 }
 

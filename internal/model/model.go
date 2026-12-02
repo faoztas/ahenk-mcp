@@ -304,7 +304,7 @@ func (s *Submission) Normalize(defaultCwd string, cfg *Config) error {
 
 // TargetSpec explicit target driver or dynamic F/P tier selection.
 type TargetSpec struct {
-	Provider string `json:"provider,omitempty" jsonschema:"Target provider driver, or 'auto' for quota-aware F/P routing (enum: auto, agy, opencode, codex, claude, copilot, acp)"`
+	Provider string `json:"provider,omitempty" jsonschema:"Target provider driver, or 'auto' for quota-aware F/P routing (enum: auto, agy, opencode, codex, claude, acp)"`
 	Model    string `json:"model,omitempty" jsonschema:"Exact model ID (e.g. gemini-3.8-flash, gemini-4-argon, opencode/glm-5.3-flash-free, claude-sonnet-4-6, gpt-5.4)"`
 	Tier     string `json:"tier,omitempty" jsonschema:"F/P routing tier: 'free'/'cheap' (Flash/OpenCode), 'balanced' (Sonnet/Argon), 'hard'/'frontier' (Codex/Opus)"`
 	Effort   string `json:"effort,omitempty" jsonschema:"Reasoning effort level (low, medium, high, max)"`

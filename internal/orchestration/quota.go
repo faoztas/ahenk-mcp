@@ -45,7 +45,7 @@ func (e *Engine) readQuotasOnce() {
 			break
 		}
 	}
-	for _, provider := range []string{"codex", "agy", "claude", "copilot"} {
+	for _, provider := range []string{"codex", "agy", "claude"} {
 		if e.ctx.Err() != nil {
 			return
 		}
@@ -92,7 +92,7 @@ func (e *Engine) Quota(provider string) []providers.Quota {
 	defer e.mu.Unlock()
 	now := time.Now().UTC()
 	out := make([]providers.Quota, 0, 8)
-	for _, id := range []string{"codex", "agy", "opencode", "copilot", "claude"} {
+	for _, id := range []string{"codex", "agy", "opencode", "claude"} {
 		if provider != "" && provider != id {
 			continue
 		}
@@ -355,7 +355,7 @@ func (e *Engine) ActiveCircuitBreakers() []map[string]any {
 		seen[k] = len(out)
 		out = append(out, entry)
 	}
-	for _, p := range []string{"agy", "codex", "claude", "copilot"} {
+	for _, p := range []string{"agy", "codex", "claude"} {
 		if until := e.cooldown[p]; until.After(now) {
 			add(p, "", "provider", "COOLDOWN", until)
 		}

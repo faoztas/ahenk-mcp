@@ -54,6 +54,16 @@ func unverifiedFault(t *testing.T, err error) bool {
 	return err != nil && errors.As(err, &fault) && fault.Code == "CODEXBAR_BINARY_UNVERIFIED"
 }
 
+func TestUnsupportedQuotaProviderDoesNotVerifyObserver(t *testing.T) {
+	rows := readCodexBar(t.Context(), "unsupported", model.ProviderConfig{}, "", "", filepath.Join(t.TempDir(), "missing-observer"))
+	if len(rows) != 1 || rows[0].Provider != "unsupported" || rows[0].State != "UNKNOWN" || rows[0].Reason != "USAGE_UNSUPPORTED" {
+		t.Fatalf("unsupported provider reached observer verification: %+v", rows)
+	}
+	if quotas, err := DecodeCodexBar(strings.NewReader("{}"), "unsupported", time.Now()); err == nil || len(quotas) != 0 {
+		t.Fatalf("unsupported provider export accepted: %+v %v", quotas, err)
+	}
+}
+
 func TestResolveCodexBarBinaryFollowsSymlinks(t *testing.T) {
 	dir := t.TempDir()
 	real := filepath.Join(dir, "CodexBarCLI")

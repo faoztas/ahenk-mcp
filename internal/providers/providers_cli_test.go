@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -80,6 +79,18 @@ func TestRegistryCLIModels(t *testing.T) {
 				t.Errorf("expected claude candidate mode 'cli', got %s", c.Mode)
 			}
 		}
+	}
+}
+
+func TestRegistryContainsSupportedProvidersOnly(t *testing.T) {
+	reg := New(model.Config{Providers: []model.ProviderConfig{{ID: "unsupported", Model: "claude-sonnet-5-5", EnableSynthetic: true}}})
+	for _, candidate := range reg.Candidates {
+		if !slices.Contains([]string{"agy", "opencode", "codex", "claude"}, candidate.Provider) {
+			t.Errorf("unsupported provider listed: %q", candidate.Provider)
+		}
+	}
+	if tier := FPTier("unsupported", "claude-sonnet-5-5"); tier != "" {
+		t.Errorf("unsupported provider assigned a price tier: %q", tier)
 	}
 }
 
@@ -461,67 +472,5 @@ func TestLocalProviderRemainsUnavailableUntilCapabilityVerified(t *testing.T) {
 	if _, err := New(model.Config{}).Run(ctx, dir, localCap,
 		model.Task{Objective: "probe local inference", Mode: "read_only", DataClass: "synthetic"}, nil, nil); err == nil {
 		t.Fatal("G-029: default routing executed an unverified local inference worker")
-	}
-}
-
-// TestCopilotStaysDisabledUntilEntitlementAndCostVerified pins G-030 / E3.4 as
-// a decision guard: copilot remains disabled (CLAUDE_ONLY_UNAVAILABLE) in
-// providers.New even when configured or paired with CodexBar copilot decode
-// support, until Claude-only role entitlement and cost policy are verified.
-func TestCopilotStaysDisabledUntilEntitlementAndCostVerified(t *testing.T) {
-	dir := t.TempDir()
-	copilotBinary := createDummyExecutable(t, dir, "copilot")
-
-	// CodexBar copilot decoding and the cheap price tier are diagnostics only;
-	// neither is worker entitlement or a verified cost policy.
-	now := time.Date(2026, 11, 12, 9, 45, 0, 0, time.UTC)
-	rows, err := decodeCodexBar(strings.NewReader(codexBar084Fixture(t, "codexbar_084_copilot.json")), "copilot", "oauth", "", now)
-	if err != nil || len(rows) != 1 || rows[0].Provider != "copilot" {
-		t.Fatalf("G-030: CodexBar copilot decode support must remain intact: rows=%+v err=%v", rows, err)
-	}
-	if FPTier("copilot", "claude-sonnet-5-5") == "" {
-		t.Fatal("G-030: copilot price tier classification must remain intact")
-	}
-
-	providers := []model.ProviderConfig{
-		{ID: "copilot", Path: copilotBinary, Model: "claude-sonnet-5-5", Speed: "fast", EnableSynthetic: true},
-	}
-	var reg Registry
-	for _, tc := range []struct {
-		name string
-		cfg  model.Config
-	}{
-		{"default config", model.Config{}},
-		{"configured copilot", model.Config{Providers: providers}},
-		{"configured copilot with CodexBar", model.Config{EnableCodexBar: true, Providers: providers}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := New(tc.cfg)
-			if tc.name == "configured copilot with CodexBar" {
-				reg = r
-			}
-			candidates := registryCandidates(r, func(c model.Capability) bool { return c.Provider == "copilot" })
-			if len(candidates) != 1 {
-				t.Fatalf("G-030: expected exactly one copilot candidate, got %+v", candidates)
-			}
-			copilot := candidates[0]
-			if copilot.Status != "disabled" || copilot.Reason != "CLAUDE_ONLY_UNAVAILABLE" {
-				t.Fatalf("G-030: copilot must stay disabled (CLAUDE_ONLY_UNAVAILABLE) until Claude-only entitlement and cost policy are verified, got status=%q reason=%q",
-					copilot.Status, copilot.Reason)
-			}
-			if copilot.Model != "" || copilot.Fingerprint != "" {
-				t.Fatalf("G-030: copilot config was partially admitted into the registry: %+v", copilot)
-			}
-			if AllowsTrustedLocal(copilot) {
-				t.Fatal("G-030: a disabled copilot candidate must not be trusted-local eligible")
-			}
-		})
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	attempt := model.Capability{Provider: "copilot", Model: "claude-sonnet-5-5", Status: "available", Mode: "cli"}
-	if _, err := reg.Run(ctx, dir, attempt, model.Task{Objective: "probe copilot", Mode: "read_only", DataClass: "synthetic"}, nil, nil); err == nil {
-		t.Fatal("G-030: copilot dispatched without verified entitlement and cost policy")
 	}
 }

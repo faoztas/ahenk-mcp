@@ -50,7 +50,6 @@ func New(c model.Config) Registry {
 		{Provider: "agy", Status: "unverified", Reason: "ZERO_COST_UNVERIFIED", Mode: "headless", Speed: "fast",
 			Cost: agyUnverifiedCost(), Profiles: agyProfiles()},
 		{Provider: "opencode", Status: "unverified", Reason: "PERMISSION_AND_FREE_MODEL_SMOKE_REQUIRED", Mode: "tool_free", Speed: "fast"},
-		{Provider: "copilot", Status: "disabled", Reason: "CLAUDE_ONLY_UNAVAILABLE"},
 	}}
 	for _, m := range defaultCodexModels {
 		r.Candidates = append(r.Candidates, model.Capability{
@@ -74,7 +73,7 @@ func New(c model.Config) Registry {
 	}
 	for _, p := range c.Providers {
 		i := slices.IndexFunc(r.Candidates, func(m model.Capability) bool { return m.Provider == p.ID })
-		if i < 0 || p.ID == "copilot" {
+		if i < 0 {
 			continue
 		}
 		if p.ID == "codex" || p.ID == "claude" {

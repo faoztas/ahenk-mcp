@@ -382,22 +382,22 @@ func (f clientPreferenceFixture) audit(t *testing.T, client *mcp.ClientSession, 
 
 func readPreferenceExample(t *testing.T) map[string]any {
 	t.Helper()
-	readme, err := os.ReadFile("../../README.md")
+	guide, err := os.ReadFile("../../docs/operator-guide.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, section, found := strings.Cut(string(readme), "### Repository routing presets and one-job overrides")
+	_, section, found := strings.Cut(string(guide), "### Repository routing presets and one-job overrides")
 	if !found {
-		t.Fatal("README routing preset section is missing")
+		t.Fatal("operator guide routing preset section is missing")
 	}
 	_, body, found := strings.Cut(section, "```json\n")
 	if !found {
-		t.Fatal("README override example is missing")
+		t.Fatal("operator guide override example is missing")
 	}
 	sample, _, found := strings.Cut(body, "\n```")
 	var request map[string]any
 	if err := json.Unmarshal([]byte(sample), &request); !found || err != nil {
-		t.Fatalf("invalid README override example: %v", err)
+		t.Fatalf("invalid operator guide override example: %v", err)
 	}
 	return request
 }
