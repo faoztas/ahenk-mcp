@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/faoztas/ahenk-mcp/internal/execution"
 	"github.com/faoztas/ahenk-mcp/internal/model"
 )
 
@@ -172,19 +173,24 @@ func TestCodexRechecksBinaryAfterGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	bin := filepath.Join(dir, "worker")
-	// Model an upgrade while the read-only config probe is running.
-	a := "#!/bin/sh\n[ \"$1\" != -c ] || { mv replacement worker; exit 1; }\nexit 1\n"
+	// Replace the probe process with mv so the binary change does not also
+	// introduce a shell child into the cleanup path under test.
+	a := "#!/bin/sh\n[ \"$1\" != --fixture-ready ] || exit 0\n[ \"$1\" != -c ] || exec /bin/mv replacement worker\nexit 1\n"
 	if err = os.WriteFile(bin, []byte(a), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err = os.WriteFile(filepath.Join(dir, "replacement"), []byte("#!/bin/sh\ntouch launched\nexit 1\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
+	readyCLIFixture(t, bin)
 	r := Registry{cliPaths: map[string]string{"codex\x00fixture": bin}}
 	c := model.Capability{Provider: "codex", Model: "fixture", Mode: "cli", Status: "available", Fingerprint: model.Hash([]byte(a))}
 	task := model.Task{Mode: "read_only", Objective: "inspect", DataClass: "synthetic", RoutingProfile: model.RoutingProfilePrice}
 	if _, err = r.Run(t.Context(), dir, c, task, nil, nil); !cliTestFault(err, "BINARY_CHANGED") {
 		t.Fatalf("expected BINARY_CHANGED after probe, got %v", err)
+	}
+	if !execution.LeaseReleased(dir) {
+		t.Fatal("probe worker lease was not released")
 	}
 	if _, err = os.Stat(filepath.Join(dir, "replacement")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("probe failed to install fixture replacement")
