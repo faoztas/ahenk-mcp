@@ -55,6 +55,7 @@ type resultInput struct {
 type capabilitiesInput struct {
 	RefreshCatalog bool   `json:"refresh_catalog,omitempty"`
 	RepoID         string `json:"repo_id,omitempty"`
+	Cwd            string `json:"cwd,omitempty" jsonschema:"Absolute working directory used to look up an existing repository registration when repo_id is omitted."`
 	Provider       string `json:"provider,omitempty"`
 	IncludeQuota   bool   `json:"include_quota,omitempty"`
 	Cursor         string `json:"cursor,omitempty"`
@@ -64,6 +65,14 @@ type response map[string]any
 
 func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "ahenk", Version: model.Version}, nil)
+	connection := func() response {
+		out := response{"scheduler_status": "active", "version": model.Version, "binary_sha256": execution.SelfBinarySHA256()}
+		if e == nil {
+			out["scheduler_status"] = "state_busy"
+			out["next_action"] = "reconnect_after_owner_exits"
+		}
+		return out
+	}
 	jobResponse := func(j model.Job) response {
 		out := status(j)
 		if j.ID == "" {
@@ -207,9 +216,9 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 		return out, nil
 	}
 
-	add(s, e, "delegate_task", "Delegate an objective to a bounded subagent in an isolated worktree. A string task defaults to wait. A structured task or objective defaults to async. Set execution_mode to choose explicitly.", false, handleDelegateTask, delegateDualFormSchema)
-	add(s, e, "spawn_subagent", "Spawn an autonomous subagent for isolated work. Alias for delegate_task.", false, handleDelegateTask, delegateDualFormSchema)
-	add(s, e, "wait_jobs", "Wait for one or more subagent jobs to finish. Use after launching multiple parallel subagents with execution_mode:'async'.", false,
+	add(s, e, "delegate_task", "Delegate an objective to a bounded subagent in an isolated worktree. A string task defaults to wait. A structured task or objective defaults to async. Set execution_mode to choose explicitly.", toolMutation, handleDelegateTask, delegateDualFormSchema)
+	add(s, e, "spawn_subagent", "Spawn an autonomous subagent for isolated work. Alias for delegate_task.", toolMutation, handleDelegateTask, delegateDualFormSchema)
+	add(s, e, "wait_jobs", "Wait for one or more subagent jobs to finish. Use after launching multiple parallel subagents with execution_mode:'async'.", toolReadOnly,
 		func(ctx context.Context, in model.WaitJobsInput) (response, error) {
 			norm, err := in.Normalize()
 			if err != nil {
@@ -226,7 +235,7 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 			}
 			return response{"jobs": results, "count": len(results)}, nil
 		})
-	add(s, e, "delegate_batch", "Queue up to eight tasks with dependencies and optional verified result handoffs.", false,
+	add(s, e, "delegate_batch", "Queue up to eight tasks with dependencies and optional verified result handoffs.", toolMutation,
 		func(ctx context.Context, input model.BatchInput) (response, error) {
 			in := model.Batch(input)
 			env := ipc.DelegationEnv(ctx)
@@ -251,7 +260,7 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 			})
 			return jobResponse(j), err
 		})
-	add(s, e, "get_job_status", "Read a job status without waiting for completion.", false,
+	add(s, e, "get_job_status", "Read a job status without waiting for completion.", toolReadOnly,
 		func(_ context.Context, in diagnosticJobID) (response, error) {
 			if !model.ValidID(in.JobID) {
 				return nil, model.Error("INVALID_INPUT", "invalid job_id")
@@ -267,7 +276,7 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 			addRoutingEvidence(out, store.ProjectRoutingEvidence(j, auditModelIdentity(j, e.CandidatesSnapshot())))
 			return out, nil
 		})
-	add(s, e, "list_jobs", "List durable jobs visible under current repository policies.", false,
+	add(s, e, "list_jobs", "List durable jobs visible under current repository policies.", toolReadOnly,
 		func(_ context.Context, in listInput) (response, error) {
 			if in.Limit == 0 {
 				in.Limit = 20
@@ -288,7 +297,7 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 			}
 			return response{"jobs": items, "next_cursor": next}, nil
 		})
-	add(s, e, "cancel_job", "Cancel a durable job and terminate its worker.", false,
+	add(s, e, "cancel_job", "Cancel a durable job and terminate its worker.", toolMutation,
 		func(_ context.Context, in jobID) (response, error) {
 			if !model.ValidID(in.JobID) {
 				return nil, model.Error("INVALID_INPUT", "invalid job_id")
@@ -296,7 +305,7 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 			j, err := e.Cancel(in.JobID)
 			return jobResponse(j), err
 		})
-	add(s, e, "resume_job", "Resume a paused or interrupted job, or retry one malformed review, with the original deadline and snapshot.", false,
+	add(s, e, "resume_job", "Resume a paused or interrupted job, or retry one malformed review, with the original deadline and snapshot.", toolMutation,
 		func(_ context.Context, in resumeInput) (response, error) {
 			if !model.ValidID(in.JobID) || !model.ValidID(in.RequestID) {
 				return nil, model.Error("INVALID_INPUT", "invalid job_id or request_id")
@@ -304,14 +313,14 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 			j, err := e.Resume(in.JobID, in.RequestID)
 			return jobResponse(j), err
 		})
-	add(s, e, "get_job_result", "Read a summary, route evidence, or a bounded page of a verified diff.", false,
+	add(s, e, "get_job_result", "Read a summary, route evidence, or a bounded page of a verified diff.", toolReadOnly,
 		func(ctx context.Context, in resultInput) (response, error) {
 			if !model.ValidID(in.JobID) {
 				return nil, model.Error("INVALID_INPUT", "invalid job_id")
 			}
 			j, err := e.Get(in.JobID)
 			if err != nil {
-				return nil, err
+				return connection(), err
 			}
 			out := jobResponse(j)
 			switch in.View {
@@ -373,27 +382,35 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 			}
 			return out, nil
 		})
-	add(s, e, "list_capabilities", "Show scheduler and provider availability. To refresh OpenCode catalog metadata, set refresh_catalog with repo_id and provider opencode.", true,
+	add(s, e, "list_capabilities", "Show scheduler and provider availability. Use repo_id or the cwd of an already registered repository. To refresh OpenCode catalog metadata, also set provider opencode and refresh_catalog.", toolDiagnostic,
 		func(ctx context.Context, in capabilitiesInput) (response, error) {
+			out := connection()
 			if e == nil {
-				return response{"scheduler_status": "state_busy", "next_action": "reconnect_after_owner_exits",
-					"version": model.Version, "binary_sha256": execution.SelfBinarySHA256()}, nil
+				return out, nil
 			}
-			if in.RepoID != "" {
-				if !e.HasRepo(in.RepoID) {
-					return nil, model.GateError("REPO_NOT_REGISTERED", "REPO_NOT_REGISTERED", "repository is not registered", "register_repository_in_config")
+			if in.RepoID == "" && in.Cwd != "" {
+				id, err := e.RegisteredRepoForCWD(in.Cwd)
+				if err != nil {
+					return out, err
 				}
+				in.RepoID = id
+			}
+			if in.RepoID != "" && !e.HasRepo(in.RepoID) {
+				return out, model.GateError("REPO_NOT_REGISTERED", "REPO_NOT_REGISTERED", "repository is not registered", "register_repository_in_config")
 			}
 			repoProviders := e.RepoProviders(in.RepoID)
+			allowsOpenCode := slices.ContainsFunc(repoProviders, func(p string) bool {
+				return orchestration.NormalizeProvider(p) == "opencode"
+			})
 			if in.RefreshCatalog {
 				if in.RepoID == "" || in.Provider != "opencode" {
-					return nil, model.Error("INVALID_INPUT", "refresh_catalog requires repo_id and provider opencode")
+					return out, model.Error("INVALID_INPUT", "refresh_catalog requires a registered repo_id or cwd and provider opencode")
 				}
-				if !slices.ContainsFunc(repoProviders, func(p string) bool { return orchestration.NormalizeProvider(p) == "opencode" }) {
-					return nil, model.Error("POLICY_DENIED", "repository does not allow OpenCode")
+				if !allowsOpenCode {
+					return out, model.Error("POLICY_DENIED", "repository does not allow OpenCode")
 				}
 				if err := e.RefreshOpenCodeCatalog(ctx); err != nil && ctx.Err() != nil {
-					return nil, ctx.Err()
+					return out, ctx.Err()
 				}
 			}
 			capacity, warnings, preview := e.Capacity(in.RepoID)
@@ -435,15 +452,24 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 				}
 				items = append(items, c)
 			}
-			out := response{
-				"scheduler_status": "active",
-				"version":          model.Version,
-				"binary_sha256":    execution.SelfBinarySHA256(),
-				"providers":        publicView{items, publicCapability},
-				"local_runners":    e.LocalRunners(),
-				"routing_summary":  routingSummary(items, e.ActiveCircuitBreakers(), preview),
+			out["providers"] = publicView{items, publicCapability}
+			out["local_runners"] = e.LocalRunners()
+			out["routing_summary"] = routingSummary(items, e.ActiveCircuitBreakers(), preview)
+			if in.Provider == "opencode" && slices.ContainsFunc(items, func(c model.Capability) bool {
+				return c.Reason == "OPENCODE_CATALOG_UNVERIFIED"
+			}) {
+				switch {
+				case in.RefreshCatalog:
+					out["next_action"] = "check_opencode_catalog_access"
+				case in.RepoID == "":
+					out["next_action"] = "supply_repo_scope_for_catalog_refresh"
+				case allowsOpenCode:
+					out["next_action"] = "refresh_opencode_catalog"
+					out["next_args"] = capabilitiesInput{RepoID: in.RepoID, Provider: "opencode", IncludeQuota: in.IncludeQuota, RefreshCatalog: true}
+				}
 			}
 			if in.RepoID != "" {
+				out["repo_id"] = in.RepoID
 				out["repo_admission"] = e.RepoAdmission(in.RepoID)
 			}
 			if len(warnings) != 0 {
@@ -460,12 +486,12 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 			return out, nil
 		})
 
-	add(s, e, "get_provider_quotas", "Read remaining percentages, states, and circuit states for all provider quota bars.", true,
+	add(s, e, "get_provider_quotas", "Read remaining percentages, states, and circuit states for all provider quota bars.", toolDiagnostic,
 		func(_ context.Context, _ emptyInput) (response, error) {
 			return response{"bars": e.QuotaBars(time.Now().UTC())}, nil
 		})
 
-	add(s, e, "get_active_circuit_breakers", "Read active provider circuit breakers and cooldown deadlines.", true,
+	add(s, e, "get_active_circuit_breakers", "Read active provider circuit breakers and cooldown deadlines.", toolDiagnostic,
 		func(_ context.Context, _ emptyInput) (response, error) {
 			if e == nil {
 				return response{"tripped_breakers": []map[string]any{}}, nil
@@ -473,7 +499,7 @@ func New(e *orchestration.Engine, cfg model.Config, r providers.Registry) *mcp.S
 			return response{"tripped_breakers": e.ActiveCircuitBreakers()}, nil
 		})
 
-	add(s, e, "get_routing_audit", "Retrieve dynamic routing decision history and fallbacks for a given job ID.", true,
+	add(s, e, "get_routing_audit", "Retrieve dynamic routing decision history and fallbacks for a given job ID.", toolDiagnostic,
 		func(_ context.Context, in diagnosticJobID) (response, error) {
 			if !model.ValidID(in.JobID) {
 				return nil, model.Error("INVALID_INPUT", "invalid job_id")
@@ -606,13 +632,25 @@ func status(j model.Job) response {
 	return out
 }
 
-func add[I any](s *mcp.Server, e *orchestration.Engine, name, description string, diagnostic bool, fn func(context.Context, I) (response, error), adjust ...func(map[string]any)) {
+type toolAccess uint8
+
+const (
+	toolMutation toolAccess = iota
+	toolReadOnly
+	toolDiagnostic
+)
+
+func add[I any](s *mcp.Server, e *orchestration.Engine, name, description string, access toolAccess, fn func(context.Context, I) (response, error), adjust ...func(map[string]any)) {
 	wire := schemaWire[I]()
 	for _, adjustSchema := range adjust {
 		adjustSchema(wire)
 	}
-	s.AddTool(&mcp.Tool{Name: name, Description: description, InputSchema: wire}, func(ctx context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		if e == nil && !diagnostic {
+	tool := &mcp.Tool{Name: name, Description: description, InputSchema: wire}
+	if access == toolReadOnly || access == toolDiagnostic {
+		tool.Annotations = &mcp.ToolAnnotations{ReadOnlyHint: true}
+	}
+	s.AddTool(tool, func(ctx context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if e == nil && access != toolDiagnostic {
 			return toolError(model.GateError("STATE_BUSY", "STATE_BUSY", "another stdio session owns this state; reconnect after the owner exits", "reconnect_after_owner_exits")), nil
 		}
 		if len(r.Params.Arguments) > 256<<10 {
@@ -631,30 +669,21 @@ func add[I any](s *mcp.Server, e *orchestration.Engine, name, description string
 		if err != nil {
 			return toolError(err, out), nil
 		}
+		if out == nil {
+			out = response{}
+		}
 		out["schema_version"] = 1
-		summary := "Ahenk " + name
 		if st, ok := out["status"].(string); ok {
 			if _, job := out["job_id"]; job {
 				switch st {
 				case model.Created, model.Queued, model.Running, model.Verifying, model.RetryWait, model.Cancelling, model.Paused, model.Interrupted,
 					model.Completed, model.Failed, model.Cancelled, model.TimedOut, model.Blocked, model.NotRun:
 				default:
-					st = "UNKNOWN"
-					out["status"] = st
-				}
-			}
-			summary += " " + st
-		}
-		if warnings, ok := out["capacity_warnings"].([]model.CapacityWarning); ok {
-			for _, severity := range []string{"critical", "warning", "low", "info"} {
-				i := slices.IndexFunc(warnings, func(w model.CapacityWarning) bool { return w.Severity == severity })
-				if i >= 0 {
-					summary += "\n" + warnings[i].Message
-					break
+					out["status"] = "UNKNOWN"
 				}
 			}
 		}
-		return &mcp.CallToolResult{StructuredContent: out, Content: []mcp.Content{&mcp.TextContent{Text: summary}}}, nil
+		return toolResult(out, false), nil
 	})
 }
 
@@ -720,32 +749,40 @@ func schemaWire[T any]() map[string]any {
 	return wire
 }
 
-// errorMetadataKeys are the non-sensitive handler fields retained alongside a
-// structured tool error so callers can correlate failures with a dispatched job
-// or route decision. Results, diffs, and repository metadata stay out.
-var errorMetadataKeys = []string{"job_id", "route_decision"}
-
-// preserveErrorMetadata copies allowlisted correlation fields into an error
-// response without overwriting structured error fields.
+// Error responses retain public connection and route fields only.
 func preserveErrorMetadata(wire, metadata response) {
-	for _, key := range errorMetadataKeys {
-		value, ok := metadata[key]
-		if !ok || value == nil {
-			continue
-		}
-		if s, ok := value.(string); ok && s == "" {
-			continue
-		}
-		if _, exists := wire[key]; exists {
-			continue
-		}
-		wire[key] = value
+	if id, ok := metadata["job_id"].(string); ok && id != "" {
+		wire["job_id"] = id
 	}
+	if status, ok := metadata["scheduler_status"].(string); ok && (status == "active" || status == "state_busy") {
+		wire["scheduler_status"] = status
+		wire["version"] = model.Version
+		if hash, ok := metadata["binary_sha256"].(string); ok && model.ValidSHA256(hash) {
+			wire["binary_sha256"] = hash
+		}
+	}
+	route, _ := metadata["route_decision"].(map[string]any)
+	if route == nil {
+		return
+	}
+	public := map[string]any{}
+	for _, key := range []string{"selected_model", "resolved_effort", "reason", "task_category", "capacity_state", "cost_class"} {
+		if s, ok := route[key].(string); ok {
+			public[key] = s
+		}
+	}
+	if p, ok := route["quota_pressure"]; ok {
+		switch p.(type) {
+		case nil, float64:
+			public["quota_pressure"] = p
+		}
+	}
+	wire["route_decision"] = public
 }
 
 func toolError(err error, metadata ...response) *mcp.CallToolResult {
 	var f *model.Fault
-	if !errors.As(err, &f) {
+	if !errors.As(err, &f) || f == nil {
 		f = model.Error("INTERNAL", "Ahenk could not complete the operation")
 	}
 	wire := response{"schema_version": 1, "code": f.Code, "message": f.Message, "retryable": f.Retryable}
@@ -758,6 +795,16 @@ func toolError(err error, metadata ...response) *mcp.CallToolResult {
 	if len(metadata) > 0 && metadata[0] != nil {
 		preserveErrorMetadata(wire, metadata[0])
 	}
-	return &mcp.CallToolResult{IsError: true, StructuredContent: wire,
-		Content: []mcp.Content{&mcp.TextContent{Text: f.Message}}}
+	return toolResult(wire, true)
+}
+
+func toolResult(wire response, isError bool) *mcp.CallToolResult {
+	data, err := json.MarshalIndent(wire, "", "  ")
+	if err != nil {
+		const safeJSON = `{"schema_version":1,"code":"INTERNAL","message":"Ahenk could not complete the operation","retryable":false}`
+		return &mcp.CallToolResult{IsError: true, StructuredContent: json.RawMessage(safeJSON),
+			Content: []mcp.Content{&mcp.TextContent{Text: safeJSON}}}
+	}
+	return &mcp.CallToolResult{IsError: isError, StructuredContent: wire,
+		Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}
 }

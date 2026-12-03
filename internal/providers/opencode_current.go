@@ -20,8 +20,8 @@ import (
 	"github.com/faoztas/ahenk-mcp/internal/model"
 )
 
-const openCode241Fingerprint = "01a3c90a9de90d2d350e6f618e392d63a234bc2edc482062f1581fbf3ab03b53"
 const publicZeroPrice = `{"text":{"input":{"price":0,"cache":{"read":0,"write":0}},"output":{"price":0}}}`
+const publicZeroPriceNoCacheWrite = `{"text":{"input":{"price":0,"cache":{"read":0}},"output":{"price":0}}}`
 const localZeroPrice = `[{"input":0,"output":0,"cache":{"read":0,"write":0}}]`
 
 // Compare the complete pricing tree. Preserve number lexemes so even a tiny
@@ -39,9 +39,11 @@ func zeroPriceShape(raw json.RawMessage, shape string) bool {
 	return sameZeroTree(decode(raw), decode([]byte(shape)))
 }
 
-func openCodeIntelBuild(fp, goos, arch string) bool {
-	return goos == "darwin" && arch == "amd64" && (fp == openCodeFingerprint || fp == openCode241Fingerprint)
+func openCodePlatform(goos, arch string) bool {
+	return goos == "darwin" && (arch == "amd64" || arch == "arm64")
 }
+
+type openCodeBinary struct{ path, fingerprint, version string }
 
 var exactZero = regexp.MustCompile(`^0(?:\.0+)?(?:[Ee][+-]?[0-9]+)?$`)
 
@@ -107,13 +109,14 @@ func currentOpenCodeCatalog(body []byte) (currentSnapshot, error) {
 
 func projectCurrentEntry(id string, body []byte) json.RawMessage {
 	// Reject unknown routing and billing dimensions. Descriptive fields are
-	// decoded only where needed by the pinned client's catalog schema.
+	// decoded only where needed by the supported catalog schema.
 	var entry struct {
 		ID          string `json:"id"`
 		Type        string `json:"type"`
 		Status      string `json:"status"`
 		Name        string `json:"name"`
 		Family      string `json:"family"`
+		CanonicalID string `json:"canonical_id"` // Descriptive metadata omitted from the projection.
 		Description string `json:"description"`
 		Knowledge   string `json:"knowledge"`
 		Released    string `json:"release_date"`
@@ -135,7 +138,7 @@ func projectCurrentEntry(id string, body []byte) json.RawMessage {
 	}
 	if strict.Unmarshal(body, &entry, strict.RejectUnknownMembers(true)) != nil ||
 		id != entry.ID || !model.ValidID(id) || entry.Type != "chat" || entry.Status != "" && entry.Status != "active" ||
-		!zeroPriceShape(entry.Cost, publicZeroPrice) || entry.Recommended != "chat-completions" || len(entry.API) != 1 ||
+		entry.Recommended != "chat-completions" || len(entry.API) != 1 ||
 		!slices.Contains(entry.Modalities.Input, "text") || !slices.Contains(entry.Modalities.Output, "text") ||
 		entry.Limit.Context <= 0 || entry.Limit.Output <= 0 {
 		return nil
@@ -156,6 +159,15 @@ func projectCurrentEntry(id string, body []byte) json.RawMessage {
 		route.Compatibility.ReasoningField != "" && route.Compatibility.ReasoningField != "reasoning_content" {
 		return nil
 	}
+	// The anonymous chat catalog omits the price when it does not offer cache
+	// writes. Preserve that omission in the projection and its route digest.
+	cost := publicZeroPrice
+	if !zeroPriceShape(entry.Cost, cost) {
+		cost = publicZeroPriceNoCacheWrite
+		if !zeroPriceShape(entry.Cost, cost) {
+			return nil
+		}
+	}
 	api := map[string]any{"base_url": openCodeNativeURL, "sdk": route.SDK}
 	if route.Compatibility.ReasoningField != "" {
 		api["compatibility"] = map[string]string{"reasoning_field": "reasoning_content"}
@@ -163,7 +175,7 @@ func projectCurrentEntry(id string, body []byte) json.RawMessage {
 	// The adapter sends only text. Never relay options, plugin settings, headers,
 	// tools, SDK module specifiers or request bodies supplied by the catalog.
 	projected, _ := json.Marshal(map[string]any{
-		"id": id, "name": id, "family": id, "type": "chat", "cost": json.RawMessage(publicZeroPrice),
+		"id": id, "name": id, "family": id, "type": "chat", "cost": json.RawMessage(cost),
 		"recommended_api": "chat-completions", "api": map[string]any{"chat-completions": api},
 		"release_date": entry.Released, "last_updated": entry.Updated, "knowledge": entry.Knowledge, "open_weights": entry.OpenWeights,
 		"limit": entry.Limit, "modalities": map[string]any{"input": []string{"text"}, "output": []string{"text"}},
@@ -175,7 +187,7 @@ func projectCurrentEntry(id string, body []byte) json.RawMessage {
 	return projected
 }
 
-// Only the fields in the pinned 2.4.1 model response can describe an admitted route.
+// Unsupported local routing or billing fields prevent admission.
 var currentLocalFields = strings.Fields("id modelID providerID type family name package settings capabilities variants time cost status enabled limit headers body compatibility")
 
 func (m *openCodeCatalogModel) UnmarshalJSON(b []byte) error {
@@ -243,7 +255,7 @@ func (s currentSnapshot) matching(local []openCodeCatalogModel) map[string]strin
 	return matches
 }
 
-// The pinned client exposes this reviewed compatibility field in camel case.
+// The installed protocol exposes this compatibility field in camel case.
 func projectedReasoningField(entry json.RawMessage) string {
 	var projected struct {
 		API map[string]struct {
@@ -259,22 +271,22 @@ func projectedReasoningField(entry json.RawMessage) string {
 }
 
 func currentConfig(p model.ProviderConfig) bool {
-	return p.ID == "opencode" && p.Path == openCodePath && p.ExpectedBinarySHA256 == openCode241Fingerprint && p.EnableSynthetic &&
+	return p.ID == "opencode" && p.Path != "" && p.EnableSynthetic &&
 		(p.Variant == "" || p.Variant == "default") && p.OpenCodeTransport == model.OpenCodeNativeReadAsk && (p.AttestedAccount == "" || p.AttestedAccount == model.OpenCodeAnonymous)
 }
 
-func (s currentSnapshot) routes(local []openCodeCatalogModel, configs []model.ProviderConfig) []model.Capability {
+func (s currentSnapshot) routes(binary openCodeBinary, local []openCodeCatalogModel, configs []model.ProviderConfig) []model.Capability {
 	var out []model.Capability
 	for id, digest := range s.matching(local) {
 		qualified := "opencode/" + id
 		var selected *model.ProviderConfig
 		for i := range configs {
 			p := &configs[i]
-			if currentConfig(*p) && (p.Model == "" && selected == nil || p.Model == qualified) {
+			if currentConfig(*p) && p.Path == binary.path && (p.Model == "" && selected == nil || p.Model == qualified) {
 				selected = p
 			}
 		}
-		if selected == nil {
+		if selected == nil || !model.ValidSHA256(binary.fingerprint) || selected.ExpectedBinarySHA256 != "" && selected.ExpectedBinarySHA256 != binary.fingerprint {
 			continue
 		}
 		speed := selected.Speed
@@ -283,7 +295,7 @@ func (s currentSnapshot) routes(local []openCodeCatalogModel, configs []model.Pr
 		}
 		out = append(out, model.Capability{
 			Provider: "opencode", Model: qualified, Status: "available", Reason: "SYNTHETIC_READ_ONLY_CURRENT_CATALOG", Mode: "tool_free", Speed: speed,
-			Fingerprint: openCode241Fingerprint, OpenCodeTransport: model.OpenCodeNativeReadAsk, OpenCodeEndpoint: openCodeNativeURL, OpenCodeAccount: model.OpenCodeAnonymous,
+			Fingerprint: binary.fingerprint, BinaryVersion: binary.version, OpenCodeTransport: model.OpenCodeNativeReadAsk, OpenCodeEndpoint: openCodeNativeURL, OpenCodeAccount: model.OpenCodeAnonymous,
 			OpenCodeCatalogSHA256: digest, AttestedAccount: selected.AttestedAccount, AttestedAccountSHA256: selected.AttestedAccountSHA256,
 			Quality: []model.QualityEvidence{{Role: "inference", Tier: 1, Source: "SCOPED_ROUTE_PREFLIGHT"}}, Cost: documentedFreeCost(),
 		})
@@ -300,11 +312,11 @@ func loadCurrentSnapshot(ctx context.Context) (currentSnapshot, error) {
 	return currentOpenCodeCatalog(body)
 }
 
-func withCurrentOpenCode(ctx context.Context, dir string, s currentSnapshot, work func(openCodeRuntime, []openCodeCatalogModel) error) error {
+func withCurrentOpenCode(ctx context.Context, dir string, binary openCodeBinary, s currentSnapshot, work func(openCodeRuntime, []openCodeCatalogModel) error) error {
 	if err := checkOpenCodeNativeMachinePolicy(); err != nil {
 		return err
 	}
-	return withOpenCodeWorkspacePinned(ctx, dir, "", openCodeNativeConfig, s.projection, openCode241Fingerprint, func(o openCodeRuntime) error {
+	return withOpenCodeWorkspace(ctx, dir, "", openCodeNativeConfig, s.projection, binary, func(o openCodeRuntime) error {
 		models, err := o.catalog(ctx)
 		if err != nil {
 			return err
@@ -313,12 +325,12 @@ func withCurrentOpenCode(ctx context.Context, dir string, s currentSnapshot, wor
 	})
 }
 
-func refreshOpenCode(ctx context.Context, configs []model.ProviderConfig) ([]model.Capability, error) {
+func refreshOpenCode(ctx context.Context, binary openCodeBinary, configs []model.ProviderConfig) ([]model.Capability, error) {
 	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
-	fp, err := Fingerprint(openCodePath)
-	if err != nil || !slices.ContainsFunc(configs, func(p model.ProviderConfig) bool { return refreshableConfig(p) && p.ExpectedBinarySHA256 == fp }) {
-		return nil, model.Error("BINARY_CHANGED", "installed OpenCode executable differs from configured pins")
+	fp := binary.fingerprint
+	if err := verifyCLIBinary(binary.path, fp); err != nil {
+		return nil, err
 	}
 	public, err := fetchOpenCodePublicCatalog(ctx)
 	if err != nil {
@@ -334,10 +346,10 @@ func refreshOpenCode(ctx context.Context, configs []model.ProviderConfig) ([]mod
 	}
 	var result []model.Capability
 	if fp == openCodeFingerprint {
-		result, err = refreshLegacyRoutes(ctx, dir, configs, public, s)
+		result, err = refreshLegacyRoutes(ctx, dir, binary, configs, public, s)
 	} else {
-		err = withCurrentOpenCode(ctx, dir, s, func(o openCodeRuntime, local []openCodeCatalogModel) error {
-			result = s.routes(local, configs)
+		err = withCurrentOpenCode(ctx, dir, binary, s, func(o openCodeRuntime, local []openCodeCatalogModel) error {
+			result = s.routes(binary, local, configs)
 			if len(result) > 0 {
 				return o.verifyNative(ctx, local, strings.TrimPrefix(result[0].Model, "opencode/"), 2)
 			}
@@ -393,9 +405,9 @@ func (o openCodeRuntime) waitProviderPlugin(ctx context.Context) error {
 	}
 }
 
-// OpenCodeTaskAllowed scopes 2.4.1 acceptance to the synthetic native read-only path.
+// New binaries receive only the scope proven by the current native adapter.
 func OpenCodeTaskAllowed(c model.Capability, t model.Task) bool {
-	if c.Provider != "opencode" || c.Fingerprint != openCode241Fingerprint {
+	if c.Provider != "opencode" || c.Mode != "tool_free" || c.Fingerprint == openCodeFingerprint {
 		return true
 	}
 	return c.OpenCodeTransport == model.OpenCodeNativeReadAsk && c.OpenCodeEndpoint == openCodeNativeURL && c.OpenCodeAccount == model.OpenCodeAnonymous &&
@@ -405,18 +417,10 @@ func OpenCodeTaskAllowed(c model.Capability, t model.Task) bool {
 }
 
 func openCodeRouteTransport(c model.Capability) bool {
-	if c.Fingerprint == openCode241Fingerprint {
+	if c.Fingerprint != openCodeFingerprint {
 		return c.OpenCodeTransport == model.OpenCodeNativeReadAsk && model.ValidSHA256(c.OpenCodeCatalogSHA256)
 	}
 	return openCodeTransportMatches(c.Model, c.OpenCodeTransport) || c.AuditValidUntil != nil && c.OpenCodeTransport == model.OpenCodeNativeReadAsk
-}
-
-func refreshableConfig(p model.ProviderConfig) bool {
-	if currentConfig(p) {
-		return true
-	}
-	return p.ID == "opencode" && p.Path == openCodePath && p.EnableSynthetic && p.ExpectedBinarySHA256 == openCodeFingerprint &&
-		OpenCodeIdentityMatches(p.Model, p.ExpectedBinarySHA256) && openCodeTransportMatches(p.Model, p.OpenCodeTransport)
 }
 
 func legacyLocalMatches(local []openCodeCatalogModel, id string) bool {
@@ -436,7 +440,7 @@ func legacyProjection(public []byte, s currentSnapshot, c model.Capability) (cat
 	if c.Model == openCodeLongCatModel {
 		p, err := projectOpenCodeLongCatCatalog(public)
 		if err == nil {
-			return p, openCodeLongCatCatalogSHA256
+			return p, model.Hash(p)
 		}
 		return nil, ""
 	}
@@ -462,10 +466,10 @@ func legacyAdmission(ctx context.Context, c model.Capability) ([]byte, string, e
 	return catalog, digest, nil
 }
 
-func refreshLegacyRoutes(ctx context.Context, dir string, configs []model.ProviderConfig, public []byte, s currentSnapshot) ([]model.Capability, error) {
+func refreshLegacyRoutes(ctx context.Context, dir string, binary openCodeBinary, configs []model.ProviderConfig, public []byte, s currentSnapshot) ([]model.Capability, error) {
 	var out []model.Capability
 	for _, p := range configs {
-		if p.ExpectedBinarySHA256 != openCodeFingerprint || !refreshableConfig(p) {
+		if p.ID != "opencode" || !p.EnableSynthetic || p.Path != binary.path || p.ExpectedBinarySHA256 != "" && p.ExpectedBinarySHA256 != binary.fingerprint {
 			continue
 		}
 		c := openCodeCapability(p)
@@ -476,8 +480,8 @@ func refreshLegacyRoutes(ctx context.Context, dir string, configs []model.Provid
 		if digest == "" {
 			continue
 		}
-		if err := withOpenCode(ctx, dir, catalog, false, func(o openCodeRuntime) error {
-			local, err := o.catalog(ctx)
+		if err := withOpenCode(ctx, dir, binary, catalog, false, func(o openCodeRuntime) error {
+			local, err := o.legacyCatalog(ctx)
 			if err != nil {
 				return err
 			}
@@ -517,7 +521,7 @@ func (o openCodeRuntime) runCurrentNative(ctx context.Context, s currentSnapshot
 	defer cancel()
 	id := strings.TrimPrefix(c.Model, "opencode/")
 	observed := s.matching(local)[id]
-	if o.fingerprint != openCode241Fingerprint || c.Fingerprint != o.fingerprint || !FreeRouteIdentity(c) || !OpenCodeTaskAllowed(c, t) || observed == "" || observed != c.OpenCodeCatalogSHA256 {
+	if c.Fingerprint != o.fingerprint || !FreeRouteIdentity(c) || !OpenCodeTaskAllowed(c, t) || observed == "" || observed != c.OpenCodeCatalogSHA256 {
 		return out, model.Error("ZERO_COST_UNVERIFIED", "OpenCode public and local route no longer match the admitted catalog")
 	}
 	out, err = o.runNative(ctx, local, id, prompt)

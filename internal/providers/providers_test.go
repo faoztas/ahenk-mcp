@@ -99,7 +99,7 @@ func TestAGYUsageReportDoesNotAttestCreditSetting(t *testing.T) {
  {"id":"gemini-5h","remaining_fraction":0.42,"reset_time":"2026-11-09T23:00:00Z"},
  {"id":"gemini-argon-wtu-weekly","remaining_fraction":1}
  ]}]}}}`)
-	rows, ok := decodeAGYUsage(raw, now)
+	rows, ok := decodeAGYUsage(raw, now, agySyntheticModel)
 	if !ok || len(rows) != 2 || rows[0].Remaining == nil || *rows[0].Remaining != 42 ||
 		rows[0].Family != "gemini" || rows[1].Family != "gemini_argon" ||
 		agyUnverifiedCost().Status != "ZERO_COST_UNVERIFIED" {
@@ -508,7 +508,7 @@ func TestProfileQuotaBindsConfiguredCLIWorker(t *testing.T) {
 		seen[c.Model] = true
 		switch c.Model {
 		case "custom":
-			if c.AttestedAccount != "" || c.AttestedAccountSHA256 != "" {
+			if c.Status == "available" || c.AttestedAccount != "" || c.AttestedAccountSHA256 != "" {
 				t.Fatal("mismatched binary retained attestation")
 			}
 		case "gpt-6.1-sol":
@@ -570,6 +570,37 @@ func TestAGYFiveDayNativePreflightReserve(t *testing.T) {
 			if _, err := os.Stat(marker); !os.IsNotExist(err) {
 				t.Fatal("blocked worker was started", err)
 			}
+		}
+	}
+}
+
+func TestFingerprintRejectsWritableExecutable(t *testing.T) {
+	path := writeVersionFixture(t, "1.2.3", "")
+	if err := os.Chmod(path, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Fingerprint(path); err == nil {
+		t.Fatal("world-writable worker trusted")
+	}
+}
+
+func TestInstalledWorkerPathMustBeRegularCanonicalExecutable(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	regular := filepath.Join(dir, "plain")
+	if err := os.WriteFile(regular, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	executable := writeVersionFixture(t, "2.4.3", "")
+	link := filepath.Join(dir, "indirect")
+	if err := os.Symlink(executable, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(dir, "missing"), dir, regular, link, "relative"} {
+		if fp, err := Fingerprint(path); err == nil || fp != "" {
+			t.Errorf("accepted unsafe executable %q", path)
 		}
 	}
 }

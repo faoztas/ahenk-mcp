@@ -21,12 +21,19 @@ import (
 )
 
 func probeOpenCodeCatalog(args []string) error {
-	if len(args) > 1 || len(args) == 1 && args[0] != "--longcat" && args[0] != "--public" {
-		return errors.New("probe-opencode-catalog accepts only --longcat or --public")
+	flags := flag.NewFlagSet("probe-opencode-catalog", flag.ContinueOnError)
+	path := flags.String("config", "", "configuration selecting the installed OpenCode executable")
+	public := flags.Bool("public", false, "read the public catalog only")
+	longCat := flags.Bool("longcat", false, "probe only the LongCat route")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 || *public && (*longCat || *path != "") {
+		return errors.New("select a local catalog probe or --public")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
 	defer cancel()
-	if len(args) == 1 && args[0] == "--public" {
+	if *public {
 		rows, err := providers.ProbeOpenCodePublicCatalog(ctx)
 		if err != nil {
 			return err
@@ -40,16 +47,34 @@ func probeOpenCodeCatalog(args []string) error {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	var probe providers.OpenCodeCatalogProbe
-	if len(args) == 1 {
-		probe, err = providers.ProbeOpenCodeLongCatCatalog(ctx, dir)
-	} else {
-		probe, err = providers.ProbeOpenCodeCatalog(ctx, dir)
+	encode := func(cfg *model.ProviderConfig) error {
+		probe, err := providers.ProbeOpenCodeCatalog(ctx, dir, cfg, *longCat)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(probe)
 	}
+	if *path == "" {
+		return encode(nil)
+	}
+	cfg, err := model.LoadConfig(*path)
 	if err != nil {
 		return err
 	}
-	return json.NewEncoder(os.Stdout).Encode(probe)
+	var found bool
+	for _, p := range cfg.Providers {
+		if p.ID != "opencode" {
+			continue
+		}
+		found = true
+		if err := encode(&p); err != nil {
+			return err
+		}
+	}
+	if !found {
+		return errors.New("no OpenCode worker configured")
+	}
+	return nil
 }
 
 func importOpenCodeCooldown(args []string) error {

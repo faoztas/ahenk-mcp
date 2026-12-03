@@ -296,3 +296,26 @@ func parseTime(s string) (time.Time, error) {
 	}
 	return time.Time{}, sql.ErrNoRows
 }
+
+// migrateAGYQuotaKey retains the entire newest observation, preferring native
+// telemetry on ties. Compare instants at the precision written by SaveQuotaState.
+func migrateAGYQuotaKey(tx *sql.Tx) error {
+	var legacyAt, nativeAt time.Time
+	err := tx.QueryRow("SELECT updated_at FROM provider_quota_state WHERE provider_id='antigravity'").Scan(&legacyAt)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	err = tx.QueryRow("SELECT updated_at FROM provider_quota_state WHERE provider_id='agy'").Scan(&nativeAt)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if err == nil && !legacyAt.After(nativeAt) {
+		_, err = tx.Exec("DELETE FROM provider_quota_state WHERE provider_id='antigravity'")
+		return err
+	}
+	_, err = tx.Exec("UPDATE OR REPLACE provider_quota_state SET provider_id='agy' WHERE provider_id='antigravity'")
+	return err
+}

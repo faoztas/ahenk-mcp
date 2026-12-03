@@ -57,7 +57,7 @@ func TestDistinctProviderCountsAGYAdaptersAsOne(t *testing.T) {
 		"first":  {ID: "first", Parent: "parent", Attempts: []model.Attempt{{Provider: "agy-headless"}}},
 		"second": {ID: "second", Parent: "parent"},
 	}}
-	for _, alias := range []string{"agy", "agy-acp", "daniiislo"} {
+	for _, alias := range []string{"agy", "agy-acp"} {
 		if !e.distinctTaken(e.jobs["second"], alias) {
 			t.Fatalf("same provider counted independently: %s", alias)
 		}

@@ -172,19 +172,17 @@ func runAGYAttemptWithUsage(ctx context.Context, req agyRequest, usage func(cont
 	if out.AGY.Profile == "" {
 		out.AGY.Profile = "restricted"
 	}
-	audited := req.Audited && t.Mode == "read_only" && !trusted &&
-		req.Config.ExpectedBinarySHA256 == agy153Fingerprint && AGYModelFamily(req.Config.Model) != ""
-	readOnly154 := req.Config.ExpectedBinarySHA256 == agy154Fingerprint &&
-		AGYWorkerIdentityMatches(req.Config.Model, req.Config.ExpectedBinarySHA256) && t.Mode == "read_only" &&
-		!trusted && !t.NativeChild && t.ExecutionProfile != "review" && len(req.Handoffs) == 0
-	writer154 := trusted && req.Config.ExpectedBinarySHA256 == agy154Fingerprint && AGYWorkerIdentityMatches(req.Config.Model, req.Config.ExpectedBinarySHA256)
-	if !req.Config.EnableSynthetic || !audited && !readOnly154 && !writer154 && !AGYIdentityMatches(req.Config.Model, req.Config.ExpectedBinarySHA256) ||
+	fp := req.Config.ExpectedBinarySHA256 // bound at discovery or audit
+	audited := req.Audited && t.Mode == "read_only" && !trusted && AGYWorkerIdentityMatches(req.Config.Model, fp)
+	ordinary := AGYWorkerIdentityMatches(req.Config.Model, fp) && t.Mode == "read_only" && !trusted && !t.NativeChild && t.FollowUp == "" && t.ExecutionProfile != "review" && len(req.Handoffs) == 0
+	writer := trusted && agyTrustedProfile(req.Config.Model, fp)
+	if !req.Config.EnableSynthetic || !ordinary && !writer && !AGYIdentityMatches(req.Config.Model, fp) ||
 		t.DataClass != "synthetic" ||
 		(t.Mode != "read_only" && t.Mode != "patch") ||
 		(t.ExecutionProfile != "" && t.ExecutionProfile != "restricted" && !trusted &&
 			!(t.Mode == "read_only" && (t.ExecutionProfile == "analysis" || t.ExecutionProfile == "review"))) ||
 		trusted && (t.Mode != "patch" || len(req.WritePaths) == 0) {
-		return out, model.Error("POLICY_DENIED", "AGY pilot requires a pinned model and a scoped synthetic task")
+		return out, model.Error("POLICY_DENIED", "AGY requires a verified model and a scoped synthetic task")
 	}
 	dir, err := os.Getwd()
 	if err != nil {

@@ -6,17 +6,40 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/faoztas/ahenk-mcp/internal/execution"
 	"github.com/faoztas/ahenk-mcp/internal/model"
 	"github.com/faoztas/ahenk-mcp/internal/orchestration"
 	"github.com/faoztas/ahenk-mcp/internal/providers"
 	"github.com/faoztas/ahenk-mcp/internal/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+func TestMain(m *testing.M) {
+	// The offline adapter re-executes the current binary for its subprocesses.
+	if len(os.Args) > 1 {
+		var run func() error
+		switch os.Args[1] {
+		case "_supervise_fixture":
+			run = execution.SuperviseFixture
+		case "_fixture_worker":
+			run = execution.FixtureWorker
+		}
+		if run != nil {
+			if err := run(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			os.Exit(0)
+		}
+	}
+	os.Exit(m.Run())
+}
 
 func setupTestServer(t *testing.T) (*mcp.ClientSession, *orchestration.Engine, *model.Config, string) {
 	t.Helper()
@@ -117,6 +140,45 @@ func TestServer_ToolsList_SubagentDescriptions(t *testing.T) {
 	}
 }
 
+func TestServer_ToolsList_ReadOnlyHints(t *testing.T) {
+	session, _, _, _ := setupTestServer(t)
+	list, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string]bool{
+		"wait_jobs":                   true,
+		"get_job_status":              true,
+		"list_jobs":                   true,
+		"get_job_result":              true,
+		"list_capabilities":           true,
+		"get_provider_quotas":         true,
+		"get_active_circuit_breakers": true,
+		"get_routing_audit":           true,
+		"delegate_task":               false,
+		"spawn_subagent":              false,
+		"delegate_batch":              false,
+		"cancel_job":                  false,
+		"resume_job":                  false,
+	}
+	for _, tool := range list.Tools {
+		readOnly, ok := want[tool.Name]
+		if !ok {
+			t.Errorf("unexpected tool %q", tool.Name)
+			continue
+		}
+		got := tool.Annotations != nil && tool.Annotations.ReadOnlyHint
+		if got != readOnly {
+			t.Errorf("%s readOnlyHint = %t, want %t", tool.Name, got, readOnly)
+		}
+		delete(want, tool.Name)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing tools: %v", want)
+	}
+}
+
 func TestServer_AllowUnknownFields(t *testing.T) {
 	session, _, _, _ := setupTestServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -176,32 +238,60 @@ func TestServer_SpawnSubagent_Alias(t *testing.T) {
 }
 
 func TestServer_DelegateTask_WaitMode(t *testing.T) {
-	session, e, _, _ := setupTestServer(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	const fixtureProvider = "fixture-a"
+	repoDir, brief := profileFixtureRepo(t)
+	cfg := model.Config{
+		EnableFixture: true,
+		StateDir:      filepath.Join(t.TempDir(), "state"),
+		Repositories: map[string]model.Repo{
+			"test-repo": {
+				Root:         repoDir,
+				AllowedPaths: []string{brief},
+				Providers:    []string{fixtureProvider},
+			},
+		},
+	}
+	db, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	// Keep provider discovery off the developer's PATH.
+	t.Setenv("PATH", "/usr/bin:/bin")
+	reg := providers.New(cfg)
+	engine, err := orchestration.New(cfg, db, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { engine.Close() })
+	session := connectRoutingServer(t, engine, cfg, reg)
+
+	// Allow time for snapshot preparation and both race-instrumented fixture subprocesses.
+	const waitSeconds = 15
+	ctx, cancel := context.WithTimeout(t.Context(), (waitSeconds+1)*time.Second)
 	defer cancel()
 
-	// Asynchronously mark the queued job as completed so Wait returns
-	go func() {
-		for i := 0; i < 50; i++ {
-			time.Sleep(20 * time.Millisecond)
-			e.CompleteRunningJobsForTest("Sync execution result")
-		}
-	}()
-
+	// A string task defaults to wait mode.
 	args := model.DelegateTaskInput{
-		Task:               "Synchronous subagent task",
+		Task:               "Inspect the synthetic brief",
 		RepoID:             "test-repo",
-		WaitTimeoutSeconds: 2,
+		Mode:               "read_only",
+		DataClass:          "synthetic",
+		AllowedPaths:       []string{brief},
+		Target:             &model.TargetSpec{Provider: fixtureProvider, Model: "synthetic"},
+		WaitTimeoutSeconds: waitSeconds,
 	}
 	out := callServerTool(ctx, t, session, "delegate_task", args)
-	if out["job_id"] == nil || out["job_id"] == "" {
-		t.Fatalf("expected job_id in wait mode response, got %+v", out)
+	jobID, _ := out["job_id"].(string)
+	if !model.ValidID(jobID) {
+		t.Fatalf("expected a valid job_id in wait mode response, got %+v", out)
 	}
 	if out["status"] != model.Completed {
-		t.Fatalf("expected COMPLETED status in wait mode, got %v", out["status"])
+		t.Fatalf("expected COMPLETED in wait mode, got status=%v reason_code=%v: %+v", out["status"], out["reason_code"], out)
 	}
-	if out["summary"] != "Sync execution result" {
-		t.Fatalf("expected summary in wait mode response, got %v", out["summary"])
+	const wantSummary = "Synthetic adapter completed the offline fixture."
+	if out["summary"] != wantSummary {
+		t.Fatalf("expected summary %q in wait mode response, got %+v", wantSummary, out)
 	}
 }
 

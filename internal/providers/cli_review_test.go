@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/faoztas/ahenk-mcp/internal/execution"
 	"github.com/faoztas/ahenk-mcp/internal/model"
 )
 
@@ -172,19 +173,24 @@ func TestCodexRechecksBinaryAfterGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	bin := filepath.Join(dir, "worker")
-	// Model an upgrade while the read-only config probe is running.
-	a := "#!/bin/sh\n[ \"$1\" != -c ] || { mv replacement worker; exit 1; }\nexit 1\n"
+	// Replace the probe process with mv so the binary change does not also
+	// introduce a shell child into the cleanup path under test.
+	a := "#!/bin/sh\n[ \"$1\" != --fixture-ready ] || exit 0\n[ \"$1\" != -c ] || exec /bin/mv replacement worker\nexit 1\n"
 	if err = os.WriteFile(bin, []byte(a), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err = os.WriteFile(filepath.Join(dir, "replacement"), []byte("#!/bin/sh\ntouch launched\nexit 1\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
+	readyCLIFixture(t, bin)
 	r := Registry{cliPaths: map[string]string{"codex\x00fixture": bin}}
 	c := model.Capability{Provider: "codex", Model: "fixture", Mode: "cli", Status: "available", Fingerprint: model.Hash([]byte(a))}
 	task := model.Task{Mode: "read_only", Objective: "inspect", DataClass: "synthetic", RoutingProfile: model.RoutingProfilePrice}
 	if _, err = r.Run(t.Context(), dir, c, task, nil, nil); !cliTestFault(err, "BINARY_CHANGED") {
 		t.Fatalf("expected BINARY_CHANGED after probe, got %v", err)
+	}
+	if !execution.LeaseReleased(dir) {
+		t.Fatal("probe worker lease was not released")
 	}
 	if _, err = os.Stat(filepath.Join(dir, "replacement")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("probe failed to install fixture replacement")
@@ -198,5 +204,39 @@ func TestCodexRechecksBinaryAfterGuard(t *testing.T) {
 	}
 	if _, err = os.Stat(filepath.Join(dir, "launched")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("launched unverified price worker")
+	}
+}
+
+func TestFutureCLIVersionsAndExplicitPins(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		for _, version := range []string{"8.1.7", "9.0.0"} {
+			path := writeVersionFixture(t, version, "exit 1\n")
+			fp, err := Fingerprint(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, pin := range []string{"", fp, model.Hash([]byte("other"))} {
+				cfg := model.ProviderConfig{ID: provider, Path: path, Model: "fixture", ExpectedBinarySHA256: pin}
+				r := New(model.Config{Providers: []model.ProviderConfig{cfg}})
+				found := false
+				for _, c := range r.Candidates {
+					if c.Provider != provider {
+						continue
+					}
+					if c.Model == "fixture" {
+						found = true
+						if (c.Status == "available") != (pin == "" || pin == fp) || c.Fingerprint != fp {
+							t.Errorf("future %s worker %+v", provider, c)
+						}
+					}
+					if pin != "" && pin != fp && c.Status == "available" {
+						t.Errorf("mismatched %s worker also offered %s", provider, c.Model)
+					}
+				}
+				if !found {
+					t.Fatal("missing observed worker")
+				}
+			}
+		}
 	}
 }

@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   intel-macos:
+    name: macOS x64
     runs-on: macos-15-intel
     timeout-minutes: 25
     env:
@@ -49,9 +50,72 @@ jobs:
           test -n "$first_sha"
           test "$first_sha" = "$second_sha"
           diff -qr "$smoke/first/$package" "$smoke/second/$package"
+          "$smoke/first/$package/ahenk" --help > "$smoke/help.txt"
+          test -s "$smoke/help.txt"
 
           AHENK_PACKAGE_BINARY="$smoke/first/$package/ahenk" \
             AHENK_PACKAGE_SOURCE_SHA="$source_sha" \
             AHENK_PACKAGE_SHA_FIRST="$first_sha" \
             AHENK_PACKAGE_SHA_SECOND="$second_sha" \
             go test -mod=readonly ./cmd/ahenk -run '^TestIntelPackageMCPContract$' -count=1 -v
+
+  platform-tests:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS arm64
+            runner: macos-15
+            os: darwin
+            arch: arm64
+          - platform: Ubuntu x64
+            runner: ubuntu-24.04
+            os: linux
+            arch: amd64
+          - platform: Ubuntu arm64
+            runner: ubuntu-24.04-arm
+            os: linux
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      GOWORK: 'off'
+      DIST_OS: ${{ matrix.os }}
+      DIST_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Verify native Go target
+        run: test "$(go env GOOS)/$(go env GOARCH)" = "$DIST_OS/$DIST_ARCH"
+      - run: go mod verify
+      - name: Test, including offline MCP smoke
+        run: go test -mod=readonly ./...
+      - run: go vet -mod=readonly ./...
+      - name: Race detector
+        run: CGO_ENABLED=1 go test -mod=readonly -race ./...
+      - name: Verify native package
+        shell: bash
+        run: |
+          set -euo pipefail
+          package="ahenk-$DIST_OS-$DIST_ARCH"
+          smoke="$(mktemp -d "$RUNNER_TEMP/ahenk-package.XXXXXXXX")"
+          trap 'rm -rf "$smoke"' EXIT
+
+          make dist
+          tar -xzf "dist/$package.tar.gz" -C "$smoke"
+          cmp LICENSE "$smoke/$package/LICENSE"
+          cmp docs/third-party-licenses.md "$smoke/$package/THIRD_PARTY.md"
+          test -s "$smoke/$package/licenses/go/LICENSE"
+          version="$("$smoke/$package/ahenk" --version)"
+          if [[ "$version" != "ahenk "?*" $DIST_OS/$DIST_ARCH" ]]; then
+            printf 'Expected an Ahenk version for %s/%s. The packaged binary reports %s.\n' "$DIST_OS" "$DIST_ARCH" "$version" >&2
+            exit 1
+          fi
+          "$smoke/$package/ahenk" --help > "$smoke/help.txt"
+          test -s "$smoke/help.txt"

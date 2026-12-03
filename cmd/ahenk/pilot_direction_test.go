@@ -4,6 +4,11 @@
 package main
 
 import (
+	"encoding/json/v2"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +24,14 @@ func pilotFixtureBuild(id, arch string) pilotBuild {
 	return pilotBuild{id: id, arch: arch, base: strings.Repeat("1", 40), manifest: model.Hash([]byte("manifest")), snapshot: model.Hash([]byte("snapshot")), binary: pilotCandidate}
 }
 
+func pilotFixtureArgsSHA256(repo, request, worker, selected, marker string) string {
+	return model.Digest(map[string]any{
+		"repo_id": repo, "request_id": request, "target": map[string]string{"provider": worker, "model": selected},
+		"mode": "read_only", "data_class": "synthetic", "allowed_paths": []string{"fixture.txt"}, "execution_mode": "async", "deadline_seconds": 180,
+		"objective": "Return exactly " + marker, "acceptance": []map[string]string{{"id": "marker", "description": marker}},
+	})
+}
+
 func pilotFixture(id, arch, host, worker, selected string) pilotDirection {
 	call := func(tool, key string) pilotCall {
 		return pilotCall{ID: key, Server: "ahenk", Tool: tool, Host: host, Kind: readiness.EvidenceKindSynthetic, JobID: "job-1"}
@@ -28,11 +41,7 @@ func pilotFixture(id, arch, host, worker, selected string) pilotDirection {
 	submit := call("delegate_task", "submit")
 	submit.RepoID, submit.RequestID = discovery.RepoID, "pilot-"+id+"-1"
 	marker := "AHENK-" + strings.ToUpper(id) + "-1"
-	submit.ArgsSHA256 = model.Digest(map[string]any{
-		"repo_id": discovery.RepoID, "request_id": submit.RequestID, "target": map[string]string{"provider": worker, "model": selected},
-		"mode": "read_only", "data_class": "synthetic", "allowed_paths": []string{"fixture.txt"}, "execution_mode": "async", "deadline_seconds": 180,
-		"objective": "Return exactly " + marker, "acceptance": []map[string]string{{"id": "marker", "description": marker}},
-	})
+	submit.ArgsSHA256 = pilotFixtureArgsSHA256(submit.RepoID, submit.RequestID, worker, selected, marker)
 	replay := submit
 	replay.ID = "replay"
 	digest := model.Hash([]byte(marker))
@@ -216,6 +225,201 @@ func TestPilotIndependentBuild(t *testing.T) {
 			tc.edit(&pins)
 			if verifyPilotDirection(row, pins, row.Kind) == nil {
 				t.Fatal("substituted independent build identity accepted")
+			}
+		})
+	}
+}
+
+func TestPilotDeliveryOperatorInputs(t *testing.T) {
+	pins := pilotFixtureBuild("i02", "amd64")
+	doc := map[string]string{
+		"delivery_id": "r1006-ce69f8e9d18a4450895dc5a87725ced6", "direction_id": "i02", "arch": "amd64", "host": "gemini", "repo_id": "pilot-i02",
+		"base_sha": pins.base, "manifest_sha256": pins.manifest, "source_sha256": pins.snapshot, "binary_sha256": pins.binary,
+		"request_id": "pilot-r1006-ce69f8e9d18a4450895dc5a87725ced6-i02-1", "marker": "AHENK-R1006-CE69F8E9D18A4450895DC5A87725CED6-I02-1",
+	}
+	dir := t.TempDir()
+	recordPath := filepath.Join(dir, "record.json")
+	if err := os.WriteFile(recordPath, []byte(`{"ID":"i02","Arch":"amd64","Host":"gemini","Kind":"live_acceptance","Outcome":"HOST_BLOCKED","Reason":"HOST_UNAVAILABLE"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, changeKey, changeValue, mode string
+		valid                              bool
+	}{
+		{name: "legacy", mode: "unset", valid: true},
+		{name: "hashed delivery", valid: true},
+		{name: "missing digest", mode: "path-only"},
+		{name: "missing path", mode: "digest-only"},
+		{name: "set but empty", mode: "empty"},
+		{name: "uppercase digest", mode: "uppercase"},
+		{name: "digest prefix", mode: "digest-prefix"},
+		{name: "changed bytes", mode: "changed"},
+		{name: "malformed JSON", mode: "malformed"},
+		{name: "duplicate JSON key", mode: "duplicate"},
+		{name: "unknown JSON key", changeKey: "unexpected", changeValue: "x"},
+		{name: "foreign delivery", changeKey: "delivery_id", changeValue: "r1006-55cbb68a38154c05adc67a87ef297aa6"},
+		{name: "wrong direction", changeKey: "direction_id", changeValue: "i06"},
+		{name: "wrong architecture", changeKey: "arch", changeValue: "arm64"},
+		{name: "wrong host", changeKey: "host", changeValue: "codex"},
+		{name: "wrong repository", changeKey: "repo_id", changeValue: "pilot-i06"},
+		{name: "wrong base", changeKey: "base_sha", changeValue: strings.Repeat("2", 40)},
+		{name: "wrong manifest", changeKey: "manifest_sha256", changeValue: model.Hash([]byte("other"))},
+		{name: "wrong source", changeKey: "source_sha256", changeValue: model.Hash([]byte("other"))},
+		{name: "wrong binary", changeKey: "binary_sha256", changeValue: model.Hash([]byte("other"))},
+		{name: "missing request", changeKey: "request_id"},
+		{name: "missing marker", changeKey: "marker"},
+		{name: "malformed request", changeKey: "request_id", changeValue: "pilot-r1006-ce69f8e9d18a4450895dc5a87725ced6-i02-1\n"},
+		{name: "request case", changeKey: "request_id", changeValue: "PILOT-R1006-CE69F8E9D18A4450895DC5A87725CED6-I02-1"},
+		{name: "request prefix", changeKey: "request_id", changeValue: "pilot-r1006-ce69f8e9d18a4450895dc5a87725ced6-i02-"},
+		{name: "marker case", changeKey: "marker", changeValue: "ahenk-r1006-ce69f8e9d18a4450895dc5a87725ced6-i02-1"},
+		{name: "marker prefix", changeKey: "marker", changeValue: "AHENK-R1006-CE69F8E9D18A4450895DC5A87725CED6-I02-"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := maps.Clone(doc)
+			if tc.changeKey != "" {
+				if tc.changeValue == "" {
+					delete(entry, tc.changeKey)
+				} else {
+					entry[tc.changeKey] = tc.changeValue
+				}
+			}
+			data, err := json.Marshal(entry, json.Deterministic(true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch tc.mode {
+			case "malformed":
+				data = []byte(`{"delivery_id":`)
+			case "duplicate":
+				data = append(data[:len(data)-1], []byte(`,"marker":"duplicated"}`)...)
+			}
+			digest := model.Hash(data)
+			switch tc.mode {
+			case "uppercase":
+				digest = strings.ToUpper(digest)
+			case "digest-prefix":
+				digest = digest[:16]
+			case "changed":
+				data = append(data, '\n')
+			}
+			deliveryPath := filepath.Join(dir, "delivery.json")
+			if err := os.WriteFile(deliveryPath, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := exec.Command(os.Args[0], "-test.run=^TestRecordedPilotDirection$")
+			cmd.Env = []string{"AHENK_PILOT_RECORD=" + recordPath, "AHENK_PILOT_ID=" + pins.id, "AHENK_PILOT_ARCH=" + pins.arch,
+				"AHENK_PILOT_BASE_SHA=" + pins.base, "AHENK_PILOT_MANIFEST_SHA256=" + pins.manifest,
+				"AHENK_PILOT_SOURCE_SHA256=" + pins.snapshot, "AHENK_PILOT_BINARY_SHA256=" + pins.binary}
+			switch tc.mode {
+			case "unset":
+			case "path-only":
+				cmd.Env = append(cmd.Env, "AHENK_PILOT_DELIVERY="+deliveryPath)
+			case "digest-only":
+				cmd.Env = append(cmd.Env, "AHENK_PILOT_DELIVERY_SHA256="+digest)
+			case "empty":
+				cmd.Env = append(cmd.Env, "AHENK_PILOT_DELIVERY=", "AHENK_PILOT_DELIVERY_SHA256=")
+			default:
+				cmd.Env = append(cmd.Env, "AHENK_PILOT_DELIVERY="+deliveryPath, "AHENK_PILOT_DELIVERY_SHA256="+digest)
+			}
+			output, err := cmd.CombinedOutput()
+			if !tc.valid {
+				if _, exited := err.(*exec.ExitError); exited {
+					return
+				}
+			}
+			if !tc.valid || err != nil {
+				t.Fatalf("valid=%v, error=%v\n%s", tc.valid, err, output)
+			}
+		})
+	}
+}
+
+func TestPilotDeliveryExecution(t *testing.T) {
+	const (
+		originalID          = "r1006-ce69f8e9d18a4450895dc5a87725ced6"
+		originalRequest     = "pilot-r1006-ce69f8e9d18a4450895dc5a87725ced6-i06-1"
+		originalMarker      = "AHENK-R1006-CE69F8E9D18A4450895DC5A87725CED6-I06-1"
+		continuationID      = "r1006-55cbb68a38154c05adc67a87ef297aa6"
+		continuationRequest = "pilot-r1006-55cbb68a38154c05adc67a87ef297aa6-i06-1"
+		continuationMarker  = "AHENK-R1006-55CBB68A38154C05ADC67A87EF297AA6-I06-1"
+	)
+	setRequest := func(row *pilotDirection, request, marker string) {
+		x := row.Execution
+		x.Submit.RequestID = request
+		x.Submit.ArgsSHA256 = pilotFixtureArgsSHA256(x.Submit.RepoID, request, x.Target.Provider, x.Target.Model, marker)
+		x.Replay.Submit.RequestID, x.Replay.Submit.ArgsSHA256 = request, x.Submit.ArgsSHA256
+		row.ExpectedMarker, x.Summary = marker, marker
+		x.SummarySHA256 = model.Hash([]byte(marker))
+		x.Replay.SummarySHA256 = x.SummarySHA256
+	}
+	for _, tc := range []struct {
+		name  string
+		edit  func(*pilotDirection, *pilotBuild)
+		valid bool
+	}{
+		{name: "original", valid: true},
+		{name: "continuation", valid: true, edit: func(r *pilotDirection, p *pilotBuild) {
+			p.delivery.DeliveryID, p.delivery.RequestID, p.delivery.Marker = continuationID, continuationRequest, continuationMarker
+			setRequest(r, continuationRequest, continuationMarker)
+		}},
+		{name: "legacy rejects delivery request", edit: func(_ *pilotDirection, p *pilotBuild) { p.delivery = nil }},
+		{name: "foreign delivery record", edit: func(r *pilotDirection, _ *pilotBuild) { setRequest(r, continuationRequest, continuationMarker) }},
+		{name: "request case", edit: func(r *pilotDirection, _ *pilotBuild) {
+			setRequest(r, strings.ToUpper(originalRequest), originalMarker)
+		}},
+		{name: "request prefix", edit: func(r *pilotDirection, _ *pilotBuild) { setRequest(r, originalRequest+"0", originalMarker) }},
+		{name: "marker case", edit: func(r *pilotDirection, _ *pilotBuild) {
+			setRequest(r, originalRequest, strings.ToLower(originalMarker))
+		}},
+		{name: "marker prefix", edit: func(r *pilotDirection, _ *pilotBuild) { setRequest(r, originalRequest, originalMarker+"0") }},
+		{name: "wrong replay request", edit: func(r *pilotDirection, _ *pilotBuild) { r.Execution.Replay.Submit.RequestID = continuationRequest }},
+		{name: "wrong replay arguments", edit: func(r *pilotDirection, _ *pilotBuild) {
+			r.Execution.Replay.Submit.ArgsSHA256 = model.Hash([]byte("other"))
+		}},
+		{name: "duplicate replay call", edit: func(r *pilotDirection, _ *pilotBuild) { r.Execution.Replay.Submit.ID = r.Execution.Submit.ID }},
+		{name: "wrong terminal attempt", edit: func(r *pilotDirection, _ *pilotBuild) { r.Execution.ResultAttempt++ }},
+		{name: "live fixture output", edit: func(r *pilotDirection, _ *pilotBuild) {
+			r.Execution.Verification = append(r.Execution.Verification, "FIXTURE_OUTPUT")
+		}},
+		{name: "blocked before submission", valid: true, edit: func(r *pilotDirection, _ *pilotBuild) {
+			r.Outcome, r.Reason, r.ExpectedMarker, r.Execution = "NOT_RUN", "NO_ROUTE", "", nil
+		}},
+		{name: "blocked with foreign marker", edit: func(r *pilotDirection, _ *pilotBuild) {
+			r.Outcome, r.Reason, r.ExpectedMarker, r.Execution = "NOT_RUN", "NO_ROUTE", continuationMarker, nil
+		}},
+		{name: "inconclusive without replay", valid: true, edit: func(r *pilotDirection, _ *pilotBuild) {
+			r.Outcome, r.Reason, r.Execution.Replay = "INCONCLUSIVE", "MISSING_TRACE", nil
+		}},
+		{name: "inconclusive with wrong replay", edit: func(r *pilotDirection, _ *pilotBuild) {
+			r.Outcome, r.Reason = "INCONCLUSIVE", "MISSING_TRACE"
+			r.Execution.Replay.Submit.RequestID = continuationRequest
+		}},
+		{name: "inconclusive with wrong replay repository", edit: func(r *pilotDirection, _ *pilotBuild) {
+			r.Outcome, r.Reason = "INCONCLUSIVE", "MISSING_TRACE"
+			r.Execution.Replay.Submit.RepoID = "pilot-i02"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := pilotFixture("i06", "amd64", "codex", "opencode", "opencode/rotated-b")
+			row.Kind = readiness.EvidenceKindLive
+			x := row.Execution
+			for _, call := range []*pilotCall{row.Discovery, &x.Submit, &x.Terminal, &x.Audit, &x.Result,
+				&x.Replay.Submit, &x.Replay.Audit, &x.Replay.Result, &x.OpenCode.RouteCall} {
+				call.Kind = row.Kind
+			}
+			setRequest(&row, originalRequest, originalMarker)
+			pins := pilotFixtureBuild("i06", "amd64")
+			pins.delivery = &pilotDelivery{
+				DeliveryID: originalID, DirectionID: "i06", Arch: "amd64", Host: "codex", RepoID: "pilot-i06",
+				BaseSHA: pins.base, ManifestSHA256: pins.manifest, SourceSHA256: pins.snapshot, BinarySHA256: pins.binary,
+				RequestID: originalRequest, Marker: originalMarker,
+			}
+			if tc.edit != nil {
+				tc.edit(&row, &pins)
+			}
+			if err := verifyPilotDirection(row, pins, readiness.EvidenceKindLive); (err == nil) != tc.valid {
+				t.Fatalf("valid=%v, error=%v", tc.valid, err)
 			}
 		})
 	}

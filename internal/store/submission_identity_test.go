@@ -48,11 +48,11 @@ func intent(t *testing.T) model.Submission {
 }
 
 func routedSubmit(e *orchestration.Engine, sub model.Submission) (model.Job, error) {
-	return e.SubmitRouted(sub, &model.InitialRoute{Provider: "agy", Model: "gemini", SelectedModel: "antigravity/gemini", ResolvedEffort: "medium", AutoRouted: true})
+	return e.SubmitRouted(sub, &model.InitialRoute{Provider: "agy", Model: "gemini", SelectedModel: "agy/gemini", ResolvedEffort: "medium", AutoRouted: true})
 }
 
 func TestSubmissionIdentityReadsLegacyAndRestarts(t *testing.T) {
-	for _, kind := range []string{"legacy auto", "missing evidence", "wrong evidence", "exact legacy", "v2"} {
+	for _, kind := range []string{"legacy auto", "legacy AGY", "missing evidence", "wrong evidence", "exact legacy", "v2"} {
 		run := func(t *testing.T) {
 			cfg := identityConfig(t)
 			cfg.Repositories["other"] = model.Repo{Root: t.TempDir(), AllowedPaths: []string{"."}}
@@ -63,6 +63,10 @@ func TestSubmissionIdentityReadsLegacyAndRestarts(t *testing.T) {
 			old.PreferredProvider = "codex"
 			old.PreferredModel = "gpt"
 			old.TargetEffort = "high"
+			if kind == "legacy AGY" {
+				old.PreferredProvider = "agy"
+				old.PreferredModel = "gemini-3.8-flash"
+			}
 			if fault := old.Task.Validate(cfg.Repositories["repo"]); fault != nil {
 				t.Fatal(fault)
 			}
@@ -79,8 +83,11 @@ func TestSubmissionIdentityReadsLegacyAndRestarts(t *testing.T) {
 				if _, err := db.Insert([]model.Job{j}, model.Digest(old)); err != nil {
 					t.Fatal(err)
 				}
-				if kind == "legacy auto" || kind == "wrong evidence" {
+				if kind == "legacy auto" || kind == "legacy AGY" || kind == "wrong evidence" {
 					m := "codex/gpt"
+					if kind == "legacy AGY" {
+						m = "antigravity/" + old.PreferredModel
+					}
 					if kind == "wrong evidence" {
 						m = "codex/other"
 					}
@@ -114,8 +121,12 @@ func TestSubmissionIdentityReadsLegacyAndRestarts(t *testing.T) {
 			}
 			switch kind {
 			case "v2":
-				if j.InitialRoute == nil || j.InitialRoute.SelectedModel != "antigravity/gemini" || j.Task.PreferredProvider != "" || j.Task.PreferredModel != "" || j.Task.TargetEffort != "" {
+				if j.InitialRoute == nil || j.InitialRoute.SelectedModel != "agy/gemini" || j.Task.PreferredProvider != "" || j.Task.PreferredModel != "" || j.Task.TargetEffort != "" {
 					t.Fatalf("restart lost intent or first decision: %+v", j)
+				}
+			case "legacy AGY":
+				if j.InitialRoute == nil || j.InitialRoute.SelectedModel != "antigravity/gemini-3.8-flash" || j.InitialRoute.Provider != "agy" || len(j.Attempts) != 0 {
+					t.Fatal("lost historical AGY route or started another attempt")
 				}
 			case "legacy auto":
 				if j.InitialRoute == nil || j.InitialRoute.SelectedModel != "codex/gpt" {

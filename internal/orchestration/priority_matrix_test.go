@@ -14,7 +14,7 @@ func providerFamily(modelID string) string {
 	}
 	prefix := parts[0]
 	model := parts[1]
-	if prefix == "antigravity" {
+	if prefix == "agy" {
 		if strings.HasPrefix(model, "gemini") {
 			return "gemini"
 		}
@@ -61,7 +61,7 @@ func TestPriorityMatrix10UniqueEngines(t *testing.T) {
 
 func TestCodexExhaustedFallbackLeap(t *testing.T) {
 	// P0-2: When Codex quota is exhausted (health == 0.0), router must skip all codex models
-	// and leap to next healthy provider (e.g. antigravity/gemini-4-argon for coding and debugging).
+	// and leap to next healthy provider (e.g. agy/gemini-4-argon for coding and debugging).
 	for _, cat := range []string{"coding", "debugging"} {
 		decision := EvaluateRouting(nil, cat, 0.9, map[string]float64{
 			providers.BarCodexBurst: 0.0,
@@ -70,8 +70,8 @@ func TestCodexExhaustedFallbackLeap(t *testing.T) {
 		if strings.HasPrefix(decision.SelectedModel, "codex/") {
 			t.Fatalf("category %s: selected exhausted codex model: %s", cat, decision.SelectedModel)
 		}
-		if decision.SelectedModel != "antigravity/gemini-4-argon" {
-			t.Fatalf("category %s: expected antigravity/gemini-4-argon, got %s", cat, decision.SelectedModel)
+		if decision.SelectedModel != "agy/gemini-4-argon" {
+			t.Fatalf("category %s: expected agy/gemini-4-argon, got %s", cat, decision.SelectedModel)
 		}
 	}
 }

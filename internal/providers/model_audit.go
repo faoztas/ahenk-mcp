@@ -36,6 +36,7 @@ func reuseAudit(row *model.ModelAudit, previous []model.ModelAudit) bool {
 			prior.Inference = "MODEL_UNAVAILABLE"
 		}
 		prior.Source = row.Source
+		prior.BinaryVersion = row.BinaryVersion
 		if row.Name != "" {
 			prior.Name = row.Name
 		}
@@ -64,7 +65,14 @@ func DiscoverAGY(ctx context.Context, cfg model.ProviderConfig, dir string) ([]m
 	if err != nil {
 		return nil, model.Error("MODEL_UNAVAILABLE", "AGY model discovery did not complete")
 	}
+	version := observedBinaryVersion(ctx, cfg.Path)
+	if err := verifyCLIBinary(cfg.Path, fp); err != nil {
+		return nil, err
+	}
 	rows := parseAGYModels(string(stdout), fp)
+	for i := range rows {
+		rows[i].BinaryVersion = version
+	}
 	if len(rows) == 0 {
 		return nil, model.Error("MODEL_UNAVAILABLE", "AGY model discovery returned no slugs")
 	}
@@ -115,6 +123,7 @@ func AuditAGY(ctx context.Context, cfg model.ProviderConfig, live bool, previous
 	if err != nil || !live {
 		return rows, err
 	}
+	cfg.ExpectedBinarySHA256 = rows[0].Binary
 	stopped := map[string]string{}
 	for _, prior := range previous {
 		if prior.Provider == "agy" && prior.Binary == cfg.ExpectedBinarySHA256 && prior.Family != "" {
@@ -132,7 +141,7 @@ func AuditAGY(ctx context.Context, cfg model.ProviderConfig, live bool, previous
 			row.Inference, row.Reason = reason, "SHARED_BUCKET_PROBES_STOPPED"
 			continue
 		}
-		if !cfg.EnableSynthetic || row.Binary != agy153Fingerprint || row.Family == "" {
+		if !cfg.EnableSynthetic || !AGYWorkerIdentityMatches(row.Model, row.Binary) {
 			row.Inference, row.Reason = "COST_UNVERIFIED", "NO_VERIFIED_SUBSCRIPTION_ROUTE"
 			continue
 		}
@@ -225,13 +234,14 @@ func auditFreeCandidate(id string, m publicAuditModel) bool {
 			m.Cost.Text.Output.Price != nil && *m.Cost.Text.Output.Price == 0 || strings.HasSuffix(id, "-free"))
 }
 
-func openCodeAuditRows(local []openCodeCatalogModel, catalog map[string]publicAuditModel) []model.ModelAudit {
+func openCodeAuditRows(binary openCodeBinary, local []openCodeCatalogModel, catalog map[string]publicAuditModel) []model.ModelAudit {
 	byID := map[string]model.ModelAudit{}
 	for id, entry := range catalog {
 		if !auditFreeCandidate(id, entry) {
 			continue
 		}
-		row := newAudit("opencode", "opencode/"+id, openCodeFingerprint, "OpenCode public catalog", entry.Type)
+		row := newAudit("opencode", "opencode/"+id, binary.fingerprint, "OpenCode public catalog", entry.Type)
+		row.BinaryVersion = binary.version
 		if len(entry.Name) <= 160 && !model.ContainsSecret([]byte(entry.Name)) && !strings.ContainsAny(entry.Name, "@/") {
 			row.Name = entry.Name
 		}
@@ -263,7 +273,7 @@ func openCodeAuditRows(local []openCodeCatalogModel, catalog map[string]publicAu
 			continue
 		}
 		row.Inference, row.Reason, row.Cost = "NOT_RUN", "", "VERIFIED_FREE_INSTALLED"
-		if row.Model == openCodeNativeModel {
+		if row.Model == openCodeNativeModel && binary.fingerprint == openCodeFingerprint {
 			row.Coding, row.Review = "PASS_M2A", "PASS_M2A"
 		}
 		byID[id] = row
@@ -276,7 +286,7 @@ func openCodeAuditRows(local []openCodeCatalogModel, catalog map[string]publicAu
 	return rows
 }
 
-func AuditOpenCode(ctx context.Context, live bool, cooldown AuditCooldown, previous []model.ModelAudit) ([]model.ModelAudit, error) {
+func AuditOpenCode(ctx context.Context, cfg model.ProviderConfig, live bool, cooldown AuditCooldown, previous []model.ModelAudit) ([]model.ModelAudit, error) {
 	public, publicErr := fetchOpenCodePublicCatalog(ctx)
 	dir, err := os.MkdirTemp("", "ahenk-audit-opencode-")
 	if err != nil {
@@ -288,10 +298,14 @@ func AuditOpenCode(ctx context.Context, live bool, cooldown AuditCooldown, previ
 			os.RemoveAll(dir)
 		}
 	}()
-	fp, fpErr := Fingerprint(openCodePath)
+	fp, fpErr := Fingerprint(cfg.Path)
 	if fpErr != nil {
 		return nil, fpErr
 	}
+	if cfg.ExpectedBinarySHA256 != "" && cfg.ExpectedBinarySHA256 != fp {
+		return nil, model.Error("BINARY_CHANGED", "OpenCode executable differs from the configured pin")
+	}
+	binary := openCodeBinary{cfg.Path, fp, observedBinaryVersion(ctx, cfg.Path)}
 	if publicErr != nil {
 		return nil, publicErr
 	}
@@ -311,12 +325,11 @@ func AuditOpenCode(ctx context.Context, live bool, cooldown AuditCooldown, previ
 	run := func(o openCodeRuntime, local []openCodeCatalogModel) error {
 		publicModels := publicAuditModels(public)
 
-		rows = openCodeAuditRows(local, publicModels)
-		if fp == openCode241Fingerprint {
+		rows = openCodeAuditRows(binary, local, publicModels)
+		if fp != openCodeFingerprint {
 			matches := snapshot.matching(local)
 			for i := range rows {
 				row := &rows[i]
-				row.Binary = fp
 				row.Coding, row.Review = "NOT_TESTED", "NOT_TESTED"
 				if matches[strings.TrimPrefix(row.Model, "opencode/")] != "" {
 					row.Cost, row.Inference, row.Reason = "VERIFIED_FREE_INSTALLED", "NOT_RUN", ""
@@ -352,17 +365,14 @@ func AuditOpenCode(ctx context.Context, live bool, cooldown AuditCooldown, previ
 		return nil
 	}
 	if err := checkOpenCodeNativeMachinePolicy(); err != nil {
-		rows := openCodeAuditRows(nil, publicAuditModels(public))
-		for i := range rows {
-			rows[i].Binary = fp
-		}
+		rows := openCodeAuditRows(binary, nil, publicAuditModels(public))
 		return rows, err
 	}
-	if fp == openCode241Fingerprint {
-		err = withCurrentOpenCode(ctx, dir, snapshot, run)
+	if fp != openCodeFingerprint {
+		err = withCurrentOpenCode(ctx, dir, binary, snapshot, run)
 	} else {
-		err = withOpenCode(ctx, dir, nil, true, func(o openCodeRuntime) error {
-			local, err := o.catalog(ctx)
+		err = withOpenCode(ctx, dir, binary, nil, true, func(o openCodeRuntime) error {
+			local, err := o.legacyCatalog(ctx)
 			if err != nil {
 				return err
 			}
@@ -373,7 +383,7 @@ func AuditOpenCode(ctx context.Context, live bool, cooldown AuditCooldown, previ
 		keep = errors.Is(err, execution.ErrCleanup)
 		return rows, err
 	}
-	if fp == openCode241Fingerprint {
+	if fp != openCodeFingerprint {
 		return rows, publicErr
 	}
 	for i := range rows {
@@ -386,11 +396,8 @@ func AuditOpenCode(ctx context.Context, live bool, cooldown AuditCooldown, previ
 			row.Cost, row.Inference, row.Reason = "UNVERIFIED", "COST_UNVERIFIED", "CATALOG_PIN_CHANGED"
 			break
 		}
-		row.Cost, row.Inference, row.Reason = "VERIFIED_FREE_PUBLIC_PIN", "NOT_RUN", ""
+		row.Cost, row.Inference, row.Reason = "UNVERIFIED", "MODEL_UNAVAILABLE", "INSTALLED_ROUTE_UNVERIFIED"
 
-		if !live {
-			break
-		}
 		if sharedRetry != nil {
 			row.Inference, row.Reason, row.RetryAt = "RATE_LIMITED", "SHARED_LIMIT_RECORDED", sharedRetry
 			break
@@ -405,12 +412,17 @@ func AuditOpenCode(ctx context.Context, live bool, cooldown AuditCooldown, previ
 		if err != nil {
 			return rows, err
 		}
-		err = withOpenCode(ctx, work, catalog, true, func(o openCodeRuntime) error {
-			local, err := o.catalog(ctx)
+		err = withOpenCode(ctx, work, binary, catalog, true, func(o openCodeRuntime) error {
+			local, err := o.legacyCatalog(ctx)
 			if err != nil {
 				return err
 			}
-			probeOpenCodeAudit(ctx, o, local, row, &sharedRetry)
+			if legacyLocalMatches(local, openCodeLongCatModelID) {
+				row.Cost, row.Inference, row.Reason = "VERIFIED_FREE_INSTALLED", "NOT_RUN", ""
+				if live {
+					probeOpenCodeAudit(ctx, o, local, row, &sharedRetry)
+				}
+			}
 			return nil
 		})
 		if err != nil {

@@ -12,7 +12,7 @@ func TestOpusScarcityGuardAndLunaRepositioning(t *testing.T) {
 	// 1. Opus denied for routine tasks: coding, debugging, planning, research
 	routineTasks := []string{"coding", "debugging", "planning", "research"}
 	for _, task := range routineTasks {
-		err := ValidateModelAdmission(task, "antigravity/claude-opus-5-5", 1.0)
+		err := ValidateModelAdmission(task, "agy/claude-opus-5-5", 1.0)
 		if err == nil || !strings.Contains(err.Error(), "OPUS_SCARCITY_GATE_TASK_DENIED") {
 			t.Errorf("task %s: expected OPUS_SCARCITY_GATE_TASK_DENIED, got %v", task, err)
 		}
@@ -21,19 +21,19 @@ func TestOpusScarcityGuardAndLunaRepositioning(t *testing.T) {
 	// 2. Opus admitted for architecture, code_review, agent_orchestration with health > 0.20
 	allowedTasks := []string{"architecture", "code_review", "agent_orchestration"}
 	for _, task := range allowedTasks {
-		err := ValidateModelAdmission(task, "antigravity/claude-opus-5-5", 0.50)
+		err := ValidateModelAdmission(task, "agy/claude-opus-5-5", 0.50)
 		if err != nil {
 			t.Errorf("task %s: expected allowed Opus to pass, got %v", task, err)
 		}
 	}
 
 	// 3. Opus rejected for architecture when reserve <= 0.20
-	err := ValidateModelAdmission("architecture", "antigravity/claude-opus-5-5", 0.20)
+	err := ValidateModelAdmission("architecture", "agy/claude-opus-5-5", 0.20)
 	if err == nil || !strings.Contains(err.Error(), "OPUS_RESERVE_DEPLETED") {
 		t.Errorf("expected OPUS_RESERVE_DEPLETED at 0.20, got %v", err)
 	}
 
-	err = ValidateModelAdmission("architecture", "antigravity/claude-opus-5-5", 0.19)
+	err = ValidateModelAdmission("architecture", "agy/claude-opus-5-5", 0.19)
 	if err == nil || !strings.Contains(err.Error(), "OPUS_RESERVE_DEPLETED") {
 		t.Errorf("expected OPUS_RESERVE_DEPLETED at 0.19, got %v", err)
 	}
@@ -90,7 +90,7 @@ func TestOpusDualWindowScarcityMin(t *testing.T) {
 	if health != 0.10 {
 		t.Fatalf("expected min health 0.10, got %v", health)
 	}
-	if err := ValidateModelAdmission("architecture", "antigravity/claude-opus-5-5", health); err == nil {
+	if err := ValidateModelAdmission("architecture", "agy/claude-opus-5-5", health); err == nil {
 		t.Fatalf("expected OPUS_RESERVE_DEPLETED when weekly window is depleted")
 	}
 
@@ -103,7 +103,7 @@ func TestOpusDualWindowScarcityMin(t *testing.T) {
 	if health != 0.10 {
 		t.Fatalf("expected min health 0.10, got %v", health)
 	}
-	if err := ValidateModelAdmission("architecture", "antigravity/claude-opus-5-5", health); err == nil {
+	if err := ValidateModelAdmission("architecture", "agy/claude-opus-5-5", health); err == nil {
 		t.Fatalf("expected OPUS_RESERVE_DEPLETED when 5h window is depleted")
 	}
 
@@ -116,7 +116,7 @@ func TestOpusDualWindowScarcityMin(t *testing.T) {
 	if health != 0.50 {
 		t.Fatalf("expected min health 0.50, got %v", health)
 	}
-	if err := ValidateModelAdmission("architecture", "antigravity/claude-opus-5-5", health); err != nil {
+	if err := ValidateModelAdmission("architecture", "agy/claude-opus-5-5", health); err != nil {
 		t.Fatalf("expected admission to succeed, got %v", err)
 	}
 }

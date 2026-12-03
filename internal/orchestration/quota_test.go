@@ -6,6 +6,7 @@ package orchestration
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -857,6 +858,74 @@ func TestQuotaObserverLeavesDisabledFixtureIntact(t *testing.T) {
 	}
 }
 
+func TestQuotaListsSupportedProviders(t *testing.T) {
+	e := Engine{}
+	var got []string
+	for _, row := range e.Quota("") {
+		got = append(got, row.Provider)
+	}
+	want := []string{"codex", "agy", "opencode", "claude"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("quota providers = %v, want %v", got, want)
+	}
+}
+
+func TestOpenCodeQuotaDoesNotRefreshCodexBar(t *testing.T) {
+	e, _ := openCodeFixture(time.Now())
+	e.cfg.EnableCodexBar = true
+	calls := 0
+	e.readQuotas = func() { calls++ }
+
+	rows := e.Quota("opencode")
+	e.wg.Wait()
+	if len(rows) != 2 || rows[0].Provider != "opencode" || rows[0].State != "UNKNOWN" || rows[0].Remaining != nil {
+		t.Errorf("expected OpenCode model quota diagnostics, got %+v", rows)
+	}
+	if calls != 0 {
+		t.Errorf("OpenCode quota read started %d CodexBar refreshes", calls)
+	}
+
+	_ = e.Quota("")
+	e.wg.Wait()
+	if calls != 1 {
+		t.Errorf("expected one CodexBar refresh for the all-provider read, got %d total", calls)
+	}
+}
+
+func TestOpenCodeFreeHealthUsesScopedCooldowns(t *testing.T) {
+	now := time.Now().UTC()
+	e, _ := openCodeFixture(now)
+	e.quotas = map[string][]providers.Quota{
+		"opencode": {quotaFixture("opencode", providers.BarOpenCodeFree, "", 300, 0, now)},
+	}
+	found := false
+	for _, row := range e.QuotaBars(now) {
+		if row.Bucket == providers.BarOpenCodeFree {
+			found = true
+			if row.Provider != "opencode" || row.State != "UNKNOWN" || row.Remaining != nil || row.Health != nil {
+				t.Errorf("expected unknown OpenCode Free balance, got %+v", row)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("OpenCode Free bar missing")
+	}
+	if health := e.HealthPercent(providers.BarOpenCodeFree); health != 1 {
+		t.Errorf("expected full route availability without a cooldown, got %v", health)
+	}
+	for _, tc := range []struct {
+		scope string
+		want  float64
+	}{{"model", 0.5}, {"provider", 0}} {
+		attempt := model.Attempt{Provider: "opencode", Model: "free-a", Code: "RATE_LIMIT",
+			ProviderRateLimitScope: tc.scope, FinishedAt: &now, RetryAfterMS: 120_000}
+		e.rememberOpenCodeHealth(&attempt)
+		if health := e.HealthPercent(providers.BarOpenCodeFree); health != tc.want {
+			t.Errorf("%s cooldown health = %v, want %v", tc.scope, health, tc.want)
+		}
+	}
+}
+
 func TestWorkerQuotaUsesCandidateAccount(t *testing.T) {
 	now := capacityClock
 	e, j := capacityFixture(now)
@@ -909,5 +978,17 @@ func TestControllerRejectsUnrecognizedAccountWindow(t *testing.T) {
 	rows = append(rows, quotaFixture("codex", providers.BarCodexWeekly, "", weeklyMinutes, 84, now))
 	if got := controllerWindow(rows, weeklyMinutes, now); got.Remaining == nil || *got.Remaining != 84 {
 		t.Fatal("model-specific zero displaced known account weekly balance")
+	}
+}
+
+func TestQuotaBarsUseNativeAGY(t *testing.T) {
+	bars := (*Engine)(nil).QuotaBars(time.Now())
+	for _, b := range bars {
+		switch b.Bucket {
+		case providers.BarAgyGemini, providers.BarAgyOpus5h, providers.BarAgyOpus, providers.BarAgyArgon:
+			if b.Provider != "agy" {
+				t.Errorf("%s reported provider %s", b.Bucket, b.Provider)
+			}
+		}
 	}
 }

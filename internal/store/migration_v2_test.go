@@ -7,7 +7,9 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
+	"time"
 )
 
 func TestMigrationToUserVersion2(t *testing.T) {
@@ -114,5 +116,59 @@ func TestMigrationFromVersion1ToVersion2(t *testing.T) {
 	}
 	if version != 2 {
 		t.Fatalf("expected user_version 2 after migration, got %d", version)
+	}
+}
+
+func TestV2NativeQuotaKey(t *testing.T) {
+	base := time.Date(2026, 11, 1, 2, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name        string
+		old, native int
+	}{
+		{"old only", 1, 0}, {"native only", 0, 1}, {"old newer", 2, 1}, {"native newer", 1, 2}, {"tie prefers native", 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "state")
+			db, err := Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want ProviderQuotaState
+			for _, input := range []struct {
+				id   string
+				tick int
+			}{{"antigravity", tc.old}, {"agy", tc.native}} {
+				if input.tick == 0 {
+					continue
+				}
+				retry := base.Add(time.Duration(input.tick) * time.Hour)
+				row := ProviderQuotaState{
+					ProviderID: input.id, TierName: input.id, UpdatedAt: base.Add(time.Duration(input.tick - 1)),
+					RetryAfterUTC: &retry, HealthPct: 0.7, CircuitState: "OPEN",
+					MaxWindowRequests: 100, WindowDurationHours: 5, RequestsUsedInWindow: 30,
+				}
+				if err := db.SaveQuotaState(row); err != nil {
+					t.Fatal(err)
+				}
+				if !row.UpdatedAt.Before(want.UpdatedAt) {
+					want = row
+					want.ProviderID = "agy"
+				}
+			}
+			db.Close()
+			for range 2 {
+				db, err = Open(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rows, err := db.GetQuotaStates()
+				var version int
+				versionErr := db.db.QueryRow("PRAGMA user_version").Scan(&version)
+				db.Close()
+				if versionErr != nil || version != 2 || err != nil || !reflect.DeepEqual(rows, []ProviderQuotaState{want}) {
+					t.Fatalf("version %d rows %+v want %+v: %v %v", version, rows, want, err, versionErr)
+				}
+			}
+		})
 	}
 }

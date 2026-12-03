@@ -190,10 +190,6 @@ func (s *Store) init() error {
 	}
 	const circuitTable = `CREATE TABLE IF NOT EXISTS pruned_opencode_circuit (
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), sequence INTEGER NOT NULL, decision TEXT NOT NULL)`
-	if version == 2 {
-		_, err = s.db.Exec(circuitTable)
-		return err
-	}
 	if version > 2 {
 		return fmt.Errorf("unsupported state schema %d", version)
 	}
@@ -242,6 +238,11 @@ func (s *Store) init() error {
 		CREATE INDEX IF NOT EXISTS idx_routing_audit_created ON job_routing_audit(created_at);
 		PRAGMA user_version=2;`)
 		if err != nil {
+			return err
+		}
+	}
+	if version == 2 {
+		if err := migrateAGYQuotaKey(tx); err != nil {
 			return err
 		}
 	}
@@ -441,13 +442,15 @@ func (s *Store) Delete(id string) error {
 		return err
 	}
 	defer tx.Rollback()
-	// Keep the newest accepted decision even when its job and audit rows expire.
+	// Keep the newest recovery or explicitly shared trip after its job expires.
 	_, err = tx.Exec(`INSERT INTO pruned_opencode_circuit(singleton,sequence,decision)
         SELECT 1, attempt.value ->> '$.opencode_circuit.sequence', attempt.value -> '$.opencode_circuit'
         FROM jobs, json_each(jobs.body,'$.attempts') AS attempt
         WHERE jobs.id=? AND attempt.value ->> '$.provider'='opencode'
           AND attempt.value ->> '$.finished_at' IS NOT NULL
           AND attempt.value ->> '$.opencode_circuit.sequence' > 0
+          AND (attempt.value ->> '$.opencode_circuit.until' IS NULL
+               OR attempt.value ->> '$.provider_rate_limit_scope' IN ('provider', 'pool', 'account'))
         ORDER BY 2 DESC LIMIT 1
         ON CONFLICT(singleton) DO UPDATE SET sequence=excluded.sequence, decision=excluded.decision
         WHERE excluded.sequence>pruned_opencode_circuit.sequence`, id)

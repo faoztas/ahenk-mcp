@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const Version = "0.3.0-beta.1"
+const Version = "0.7.0"
 
 const (
 	Created     = "CREATED"
@@ -304,7 +304,7 @@ func (s *Submission) Normalize(defaultCwd string, cfg *Config) error {
 
 // TargetSpec explicit target driver or dynamic F/P tier selection.
 type TargetSpec struct {
-	Provider string `json:"provider,omitempty" jsonschema:"Target provider driver, or 'auto' for quota-aware F/P routing (enum: auto, agy, opencode, codex, claude, copilot, acp)"`
+	Provider string `json:"provider,omitempty" jsonschema:"Target provider driver, or 'auto' for quota-aware F/P routing (enum: auto, agy, opencode, codex, claude, acp)"`
 	Model    string `json:"model,omitempty" jsonschema:"Exact model ID (e.g. gemini-3.8-flash, gemini-4-argon, opencode/glm-5.3-flash-free, claude-sonnet-4-6, gpt-5.4)"`
 	Tier     string `json:"tier,omitempty" jsonschema:"F/P routing tier: 'free'/'cheap' (Flash/OpenCode), 'balanced' (Sonnet/Argon), 'hard'/'frontier' (Codex/Opus)"`
 	Effort   string `json:"effort,omitempty" jsonschema:"Reasoning effort level (low, medium, high, max)"`
@@ -641,7 +641,7 @@ func (w WaitJobsInput) Normalize() (WaitJobsInput, error) {
 	dedup := make([]string, 0, len(w.JobIDs))
 	for _, id := range w.JobIDs {
 		if !ValidID(id) {
-			return w, Error("INVALID_INPUT", fmt.Sprintf("invalid job ID: %s", id))
+			return w, Error("INVALID_INPUT", "invalid job ID")
 		}
 		if !seen[id] {
 			seen[id] = true
@@ -765,6 +765,7 @@ func (r Repo) PolicyDigest() string {
 }
 
 type ProviderConfig struct {
+	BinarySHA256          string   `json:"binary_sha256,omitempty"`
 	OpenCodeTransport     string   `json:"opencode_transport,omitempty"`
 	EnableSynthetic       bool     `json:"enable_synthetic,omitempty"`
 	ID                    string   `json:"id"`
@@ -829,7 +830,17 @@ func LoadConfig(name string) (Config, error) {
 	if digest, err := hex.DecodeString(c.CodexBarBinarySHA256); c.CodexBarBinarySHA256 != "" && (err != nil || len(digest) != sha256.Size) {
 		return c, fmt.Errorf("invalid CodexBar binary pin")
 	}
-	for _, p := range c.Providers {
+	for i := range c.Providers {
+		p := &c.Providers[i]
+		if p.BinarySHA256 != "" {
+			if p.ExpectedBinarySHA256 != "" && p.ExpectedBinarySHA256 != p.BinarySHA256 {
+				return c, fmt.Errorf("conflicting provider binary pins")
+			}
+			p.ExpectedBinarySHA256, p.BinarySHA256 = p.BinarySHA256, ""
+		}
+		if p.ExpectedBinarySHA256 != "" && !ValidSHA256(p.ExpectedBinarySHA256) {
+			return c, fmt.Errorf("invalid provider binary pin")
+		}
 		if p.OpenCodeTransport != "" && (p.ID != "opencode" ||
 			p.OpenCodeTransport != OpenCodeStateless && p.OpenCodeTransport != OpenCodeNativeReadAsk) {
 			return c, fmt.Errorf("invalid OpenCode transport")
@@ -1268,6 +1279,7 @@ type ScopedExecutionProfile struct {
 }
 
 type Attempt struct {
+	BinaryVersion         string                   `json:"binary_version,omitempty"`
 	ObservedInput         *WorkerInputDigest       `json:"observed_input,omitempty"`
 	ObservedAGYProfile    *ScopedExecutionProfile  `json:"observed_agy_profile,omitempty"`
 	OpenCodeCatalogSHA256 string                   `json:"opencode_catalog_sha256,omitempty"`
@@ -1568,6 +1580,7 @@ type ExecutionProfile struct {
 }
 
 type Capability struct {
+	BinaryVersion         string             `json:"binary_version,omitempty"`
 	AttestedAccount       string             `json:"attested_account,omitempty"`
 	AttestedAccountSHA256 string             `json:"attested_account_sha256,omitempty"`
 	OpenCodeEndpoint      string             `json:"opencode_endpoint,omitempty"`

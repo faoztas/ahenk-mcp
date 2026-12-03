@@ -12,7 +12,7 @@ func TestDualCloudOutageAndFreeTierBypass(t *testing.T) {
 	cb := NewCircuitBreaker()
 	// Simulate dual cloud outage
 	cb.Trip("codex", 1*time.Hour)
-	cb.Trip("antigravity", 1*time.Hour)
+	cb.Trip("agy", 1*time.Hour)
 
 	stage := DetermineOperationalStage(0.0, 0.0, 1.0)
 	if stage != Stage5DualCloudOutage {

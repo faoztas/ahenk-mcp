@@ -209,6 +209,7 @@ func TestOperatorJobDiagnosticsScoped(t *testing.T) {
 	} {
 		j.RepoID = "demo"
 		j.RequestID = j.ID
+		j.CreatedAt = now
 		if j.PolicyDigest == "" {
 			j.PolicyDigest = cfg.Repositories["demo"].PolicyDigest()
 		}

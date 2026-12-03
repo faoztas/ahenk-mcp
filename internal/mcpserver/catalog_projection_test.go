@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -188,6 +189,76 @@ func TestCatalogRotationPublicInventoryAndHistory(t *testing.T) {
 	caps := callServerTool(t.Context(), t, busy, "list_capabilities", map[string]any{"repo_id": "demo"})
 	if caps["scheduler_status"] != "state_busy" || caps["providers"] != nil {
 		t.Fatal("busy session exposed an inventory")
+	}
+}
+
+func TestRefreshedOpenCodePickerListsCurrentFreeModelsWithoutCodexBar(t *testing.T) {
+	cfg := model.Config{StateDir: filepath.Join(t.TempDir(), "state"), Repositories: map[string]model.Repo{
+		"demo": {Root: t.TempDir(), AllowedPaths: []string{"."}, Providers: []string{"opencode"}},
+	}}
+	db, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	candidate := func(id string) model.Capability {
+		return model.Capability{
+			Provider: "opencode", Model: id, Mode: "tool_free", Status: "available", Speed: "fast",
+			Fingerprint: model.Hash([]byte("fixture binary")), AttestedAccount: model.OpenCodeAnonymous,
+			OpenCodeAccount: model.OpenCodeAnonymous, OpenCodeTransport: model.OpenCodeNativeReadAsk,
+			OpenCodeEndpoint: model.OpenCodeFreeEndpoint, OpenCodeCatalogSHA256: model.Hash([]byte(id)),
+			Quality: []model.QualityEvidence{{Role: "inference", Tier: 1, Source: "SCOPED_ROUTE_PREFLIGHT"}},
+			Cost: &model.CostEvidence{Policy: "FREE_ONLY", Status: "ZERO_PRICE_CATALOG", Documented: "VERIFIED",
+				RuntimeVerified: "UNKNOWN", Account: model.OpenCodeAnonymous},
+		}
+	}
+	var calls atomic.Int32
+	reg := providers.Registry{RefreshOpenCode: func(context.Context) ([]model.Capability, error) {
+		if calls.Add(1) == 1 {
+			return []model.Capability{candidate("opencode/current.alpha"), candidate("opencode/current.beta"), candidate("opencode/current.gamma")}, nil
+		}
+		return []model.Capability{candidate("opencode/current.beta"), candidate("opencode/current.delta"), candidate("opencode/current.gamma")}, nil
+	}}
+	e, err := orchestration.New(cfg, db, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	session := connectRoutingServer(t, e, cfg, reg)
+	for _, want := range [][]string{
+		{"opencode/current.alpha", "opencode/current.beta", "opencode/current.gamma"},
+		{"opencode/current.beta", "opencode/current.delta", "opencode/current.gamma"},
+	} {
+		out := callServerTool(t.Context(), t, session, "list_capabilities", map[string]any{
+			"repo_id": "demo", "provider": "opencode", "refresh_catalog": true, "include_quota": true,
+		})
+		var listed, quotaModels []string
+		for _, raw := range out["providers"].([]any) {
+			row := raw.(map[string]any)
+			id, _ := row["model"].(string)
+			if row["provider"] != "opencode" || row["status"] != "available" || row["opencode_catalog_sha256"] != model.Hash([]byte(id)) {
+				t.Errorf("expected an available verified catalog row, got %v", row)
+			}
+			listed = append(listed, id)
+		}
+		for _, raw := range out["quota"].([]any) {
+			row := raw.(map[string]any)
+			id, _ := row["model"].(string)
+			if row["provider"] != "opencode" || row["state"] != "UNKNOWN" || row["remaining"] != nil {
+				t.Errorf("expected an unknown OpenCode balance, got %v", row)
+			}
+			quotaModels = append(quotaModels, id)
+		}
+		slices.Sort(listed)
+		slices.Sort(quotaModels)
+		if !slices.Equal(listed, want) || !slices.Equal(quotaModels, want) {
+			t.Fatalf("picker models %v and quota models %v, want %v in both", listed, quotaModels, want)
+		}
+		summary := out["routing_summary"].(map[string]any)
+		recommended, _ := summary["recommended_free"].(string)
+		if id, ok := strings.CutPrefix(recommended, "opencode:"); !ok || !slices.Contains(want, id) {
+			t.Fatalf("expected a current free recommendation, got %v with routes %v", summary, out["routing_preview"])
+		}
 	}
 }
 

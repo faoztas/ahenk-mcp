@@ -7,7 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -759,4 +762,121 @@ func TestAGYNativeAcceptanceRequiresLiveChildEvidence(t *testing.T) {
 			t.Fatalf("verifyAGYAttemptNativeChild rejected matching session: %v", err)
 		}
 	})
+}
+
+func writeVersionFixture(t *testing.T, version, body string) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "worker")
+	if err = os.WriteFile(path, []byte("#!/bin/sh\nif [ \"$1\" = --version ]; then echo "+version+"; exit; fi\n"+body), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestInstalledAGYAdmission(t *testing.T) {
+	reset := time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339)
+	usage := strings.ReplaceAll(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.9,"reset_time":"RESET"},{"id":"gemini-weekly","remaining_fraction":0.8,"reset_time":"RESET"}]}]}}}`, "RESET", reset)
+	stubCodexBarEnv(t, fakeCodesign(t, "EQHXZ8M8AV", true), nil)
+	for _, drift := range []bool{false, true} {
+		body := "echo '" + usage + "'\n"
+		if drift {
+			body += "echo '# replacement' >> \"$0\"\n"
+		}
+		path := writeVersionFixture(t, "1.6.0", body)
+		fp, err := Fingerprint(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := model.ProviderConfig{ID: "agy", Path: path, EnableSynthetic: true, Model: agySyntheticModel}
+		reg := New(model.Config{Providers: []model.ProviderConfig{cfg}})
+		c := reg.Candidates[0]
+		if c.Status != "available" || c.Fingerprint != fp || AllowsTrustedLocal(c) || AllowsNativeChild(c, model.Task{NativeChild: true}) || AllowsAGYProfile(c, model.Task{Mode: "patch", DataClass: "synthetic"}) {
+			t.Errorf("unexpected scoped discovery: %+v", c)
+		}
+		probe, err := ProbeAGY(t.Context(), cfg, t.TempDir())
+		if drift {
+			if !cliTestFault(err, "BINARY_CHANGED") {
+				t.Errorf("probe drift: %v", err)
+			}
+			continue
+		}
+		if err != nil || probe.Admission != agySmokeAllowed || probe.Fingerprint != fp || probe.Cost.RuntimeVerified != "UNKNOWN" {
+			t.Errorf("native admission: %+v, %v", probe, err)
+		}
+		cfg.ExpectedBinarySHA256 = fp
+		if _, err = verifyAGY(t.Context(), cfg); err != nil {
+			t.Error("matching operator pin:", err)
+		}
+		cfg.ExpectedBinarySHA256 = model.Hash([]byte("other"))
+		if _, err = verifyAGY(t.Context(), cfg); !cliTestFault(err, "BINARY_CHANGED") {
+			t.Error("operator mismatch:", err)
+		}
+	}
+}
+
+func TestAGYSignatureAndVersionProvenance(t *testing.T) {
+	path := writeVersionFixture(t, "1.7.0", "exit 1\n")
+	cfg := model.ProviderConfig{ID: "agy", Path: path, Model: agySyntheticModel, EnableSynthetic: true}
+	for _, test := range []struct {
+		required string
+		valid    bool
+	}{{"foreign-team", false}, {agySignature, true}} {
+		script := writeVersionFixture(t, "1.0", `[ "$1" = --verify ] && [ "$2" = --strict ] && [ "$3" = '-R=`+test.required+`' ] && [ "$4" = '`+path+`' ]`)
+		stubCodexBarEnv(t, script, nil)
+		probe, err := ProbeAGY(t.Context(), cfg, t.TempDir())
+		if !test.valid {
+			if !cliTestFault(err, "BINARY_UNVERIFIED") {
+				t.Errorf("signature: %v", err)
+			}
+			continue
+		}
+		wire, _ := json.Marshal(probe)
+		var fields map[string]any
+		_ = json.Unmarshal(wire, &fields)
+		if err != nil || fields["binary_version"] != "1.7.0" || probe.Admission != "BLOCKED" {
+			t.Errorf("failed usage provenance: %s, %v", wire, err)
+		}
+	}
+}
+
+func TestAGYRotatingModelNeedsNamedNativeQuotaGroup(t *testing.T) {
+	stubCodexBarEnv(t, fakeCodesign(t, "EQHXZ8M8AV", true), nil)
+	reset := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	for _, tc := range []struct {
+		description string
+		want        bool
+	}{
+		{"Models within this group: Gemini 4 Neon, Gemini 4 Carbon", true},
+		{"Models within this group: Gemini 4 Carbon Plus", false},
+		{"", false},
+	} {
+		body := fmt.Sprintf(`echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"description":%q,"buckets":[{"id":"gemini-5h","remaining_fraction":1,"reset_time":%q},{"id":"gemini-weekly","remaining_fraction":1,"reset_time":%q}]}]}}}'`, tc.description, reset, reset)
+		cfg := model.ProviderConfig{ID: "agy", Model: "gemini-4-carbon-medium", EnableSynthetic: true, Path: writeVersionFixture(t, "1.6.2", body)}
+		probe, err := ProbeAGY(t.Context(), cfg, t.TempDir())
+		if err != nil || (probe.Admission == agySmokeAllowed) != tc.want {
+			t.Errorf("membership %q: %s %v", tc.description, probe.AdmissionReason, err)
+		}
+	}
+}
+
+func TestAGYDispatchBindsSelectedWorker(t *testing.T) {
+	p := writeVersionFixture(t, "1.7.1", "exit 1\n")
+	stubCodexBarEnv(t, fakeCodesign(t, "EQHXZ8M8AV", true), nil)
+	cfg := model.ProviderConfig{ID: "agy", Path: p, Model: agySyntheticModel, EnableSynthetic: true}
+	reg := New(model.Config{Providers: []model.ProviderConfig{cfg}})
+	c := reg.Candidates[0]
+	c.Fingerprint = model.Hash([]byte("stale capability"))
+	_, err := reg.Run(t.Context(), t.TempDir(), c, model.Task{Mode: "read_only", DataClass: "synthetic"}, nil, nil)
+	if !cliTestFault(err, "BINARY_CHANGED") {
+		t.Fatalf("stale selection: %v", err)
+	}
+	cfg.ExpectedBinarySHA256 = c.Fingerprint
+	failed := New(model.Config{Providers: []model.ProviderConfig{reg.agy, cfg}}).Candidates[0]
+	if failed.Status == "available" {
+		t.Fatal("pin failure retained prior AGY availability")
+	}
 }

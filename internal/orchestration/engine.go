@@ -103,6 +103,11 @@ func newEngine(c model.Config, db *store.Store, reg providers.Registry, writer p
 			if attempt.Provider == "opencode" && attempt.FinishedAt != nil {
 				freeAttempts = append(freeAttempts, attempt)
 			} else {
+				// Older attempts used the vendor ID. Restore their native cooldown
+				// without changing the persisted attempt or live provider matching.
+				if attempt.Provider == "antigravity" {
+					attempt.Provider = "agy"
+				}
 				e.rememberRateLimit(&attempt)
 			}
 		}
@@ -127,17 +132,21 @@ func newEngine(c model.Config, db *store.Store, reg providers.Registry, writer p
 		stop()
 		return nil, err
 	}
+	e.openCodeSequence = latest.Sequence
 	for i := range freeAttempts {
 		a := &freeAttempts[i]
 		e.openCodeHistory.Apply(a)
 		e.recordOpenCodeObservation(a)
-		// Only an accepted decision can change the shared breaker. Legacy
-		// observations continue to enforce their independent scoped gates.
-		if d := a.OpenCodeCircuit; d != nil && d.Sequence > latest.Sequence {
+		d := a.OpenCodeCircuit
+		if d == nil {
+			continue
+		}
+		e.openCodeSequence = max(e.openCodeSequence, d.Sequence)
+		// A generic free-limit reason can restore a model gate only.
+		if d.Sequence > latest.Sequence && (d.Until == nil || isOpenCodeSharedCircuitScope(*a)) {
 			latest = *d
 		}
 	}
-	e.openCodeSequence = latest.Sequence
 	if latest.Until != nil {
 		e.cb.cooldown["opencode"] = *latest.Until
 	}
@@ -677,7 +686,11 @@ func matchLegacySubmission(s model.Submission, digest string, job model.Job, a *
 	}
 	provider, name, ok := strings.Cut(a.AssignedModel, "/")
 	task := job.Task
-	if !ok || name == "" || provider == "" || normalizeProvider(provider) != task.PreferredProvider ||
+	auditProvider := normalizeProvider(provider)
+	if provider == "antigravity" {
+		auditProvider = "agy"
+	}
+	if !ok || name == "" || provider == "" || auditProvider != task.PreferredProvider ||
 		legacyModelName(provider, name) != legacyModelName(provider, task.PreferredModel) || a.AssignedEffort == "" || a.AssignedEffort != task.TargetEffort || a.RouteReason == "" {
 		return exact, nil
 	}
@@ -1712,7 +1725,7 @@ func (e *Engine) run(ctx context.Context, j model.Job) {
 	attemptCost := workerCostEvidence(openCodeAttemptCost(c), dispatchTask)
 	j.Attempts = append(slices.Clone(j.Attempts), model.Attempt{
 		ObservedAGYProfile: providers.ObservedAGYProfile(c, dispatchTask), EffectiveScope: &scope, ResolvedEffort: providers.AdapterEffort(c, dispatchTask), AGYWeeklyBuffer: selected.WeeklyBuffer,
-		Number: n, ProbeID: probeID, Provider: c.Provider, Model: c.Model, Fingerprint: c.Fingerprint,
+		Number: n, ProbeID: probeID, BinaryVersion: c.BinaryVersion, Provider: c.Provider, Model: c.Model, Fingerprint: c.Fingerprint,
 		OpenCodeCatalogSHA256: c.OpenCodeCatalogSHA256, OpenCodeAccount: c.OpenCodeAccount, OpenCodeTransport: c.OpenCodeTransport, OpenCodeEndpoint: c.OpenCodeEndpoint, OpenCodeRecheck: j.Task.OpenCodeRecheck, StartedAt: at,
 		DeadlineAt: at.Add(budget), HeartbeatAt: at, Handoffs: handoffManifests(handoffs), Cost: attemptCost})
 	if checkpoint != nil {

@@ -74,6 +74,8 @@ var pilotRoutes = map[string]pilotRoute{
 	"i01": {"amd64", "gemini", "codex"}, "i02": {"amd64", "gemini", "opencode"},
 	"i03": {"amd64", "opencode", "agy"}, "i04": {"amd64", "opencode", "codex"},
 	"i05": {"amd64", "codex", "agy"}, "i06": {"amd64", "codex", "opencode"},
+	"i07": {arch: "amd64", host: "codex"}, "i08": {"amd64", "opencode", "codex"},
+	"m03": {arch: "arm64"}, "m04": {arch: "arm64"},
 	"m01": {"arm64", "codex", "claude"}, "m02": {"arm64", "claude", "codex"},
 }
 
@@ -118,7 +120,62 @@ func (p pilotOpenCode) verifies(cap model.Capability, terminal store.RoutingExec
 }
 
 // Expected values come from the independently frozen release record.
-type pilotBuild struct{ id, arch, base, manifest, snapshot, binary string }
+type pilotBuild struct {
+	id, arch, base, manifest, snapshot, binary string
+	delivery                                   *pilotDelivery
+}
+
+// A separate, operator-pinned document binds one marker request to its delivery
+// and candidate. Populate it from the frozen prompt and release metadata.
+type pilotDelivery struct {
+	DeliveryID     string `json:"delivery_id"`
+	DirectionID    string `json:"direction_id"`
+	Arch           string `json:"arch"`
+	Host           string `json:"host"`
+	RepoID         string `json:"repo_id"`
+	BaseSHA        string `json:"base_sha"`
+	ManifestSHA256 string `json:"manifest_sha256"`
+	SourceSHA256   string `json:"source_sha256"`
+	BinarySHA256   string `json:"binary_sha256"`
+	RequestID      string `json:"request_id"`
+	Marker         string `json:"marker"`
+}
+
+func readPilotDelivery(path, digest string) (*pilotDelivery, error) {
+	if path == "" || !isSHA256Hex(digest) {
+		return nil, errors.New("pilot delivery requires AHENK_PILOT_DELIVERY and a full lowercase AHENK_PILOT_DELIVERY_SHA256")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if model.Hash(data) != digest {
+		return nil, errors.New("pilot delivery SHA-256 differs from the independent pin")
+	}
+	var p pilotDelivery
+	if err := json.Unmarshal(data, &p, json.RejectUnknownMembers(true)); err != nil {
+		return nil, errors.New("invalid pilot delivery JSON")
+	}
+	return &p, nil
+}
+
+func (p pilotDelivery) verifyScope(expected pilotBuild, route pilotRoute, repo string) error {
+	// i08 uses a review oracle. The route check handles multi-job directions.
+	if expected.id == "i08" {
+		return errors.New("pilot delivery pins apply to marker directions")
+	}
+	if p.DirectionID != expected.id || p.Arch != expected.arch || p.Host != route.host || p.RepoID != repo ||
+		p.BaseSHA != expected.base || p.ManifestSHA256 != expected.manifest || p.SourceSHA256 != expected.snapshot || p.BinarySHA256 != expected.binary {
+		return errors.New("pilot delivery differs from the independent candidate, direction, host or repository")
+	}
+	scope := p.DeliveryID + "-" + p.DirectionID
+	nonce, bound := strings.CutPrefix(p.RequestID, "pilot-"+scope+"-")
+	if !model.ValidID(p.DeliveryID) || !model.ValidID(p.RequestID) || !bound || !model.ValidID(nonce) ||
+		p.Marker != "AHENK-"+strings.ToUpper(scope)+"-"+nonce {
+		return errors.New("pilot delivery requires an exact scoped request and marker")
+	}
+	return nil
+}
 
 func (m pilotMachine) matches(arch string) bool {
 	if m.OS != "darwin" || m.Arch != arch {
@@ -183,7 +240,8 @@ func verifyPilotDirection(row pilotDirection, expected pilotBuild, expectedKind 
 		return errors.New("record belongs to a different pilot direction")
 	}
 	route, ok := pilotRoutes[expected.id]
-	if !ok || route.arch != row.Arch || route.host != row.Host {
+	// Automatic routing and two-host rows have separate multi-job evidence.
+	if !ok || route.worker == "" || route.arch != row.Arch || route.host != row.Host {
 		return errors.New("unknown pilot direction or wrong host/architecture")
 	}
 	if (row.Execution != nil || row.Discovery != nil) && (row.Machine == nil || !row.Machine.matches(route.arch)) {
@@ -200,6 +258,15 @@ func verifyPilotDirection(row pilotDirection, expected pilotBuild, expectedKind 
 	}
 
 	repo := "pilot-" + row.ID
+	delivery := expected.delivery
+	if delivery != nil {
+		if err := delivery.verifyScope(expected, route, repo); err != nil {
+			return err
+		}
+		if (row.Execution != nil || row.ExpectedMarker != "") && row.ExpectedMarker != delivery.Marker {
+			return errors.New("recorded marker differs from the independent delivery")
+		}
+	}
 	calls := map[string]bool{}
 	checkCall := func(call pilotCall, tool, job string) bool {
 		valid := model.ValidID(call.ID) && !calls[call.ID] && call.Server == "ahenk" && call.Host == row.Host &&
@@ -249,9 +316,15 @@ func verifyPilotDirection(row pilotDirection, expected pilotBuild, expectedKind 
 		!model.ValidID(x.Submit.RequestID) || !isSHA256Hex(x.Submit.ArgsSHA256) {
 		return errors.New("Ahenk delegation lacks repository, request or job binding")
 	}
-	nonce, bound := strings.CutPrefix(x.Submit.RequestID, repo+"-")
-	if !bound || !model.ValidID(nonce) || row.ExpectedMarker != "AHENK-"+strings.ToUpper(row.ID)+"-"+nonce {
-		return errors.New("expected marker missing or scoped to another direction")
+	if delivery != nil {
+		if x.Submit.RequestID != delivery.RequestID {
+			return errors.New("submitted request differs from the independent delivery")
+		}
+	} else {
+		nonce, bound := strings.CutPrefix(x.Submit.RequestID, repo+"-")
+		if !bound || !model.ValidID(nonce) || row.ExpectedMarker != "AHENK-"+strings.ToUpper(row.ID)+"-"+nonce {
+			return errors.New("expected marker missing or scoped to another direction")
+		}
 	}
 	if x.Summary != "" && x.Summary != row.ExpectedMarker {
 		return errors.New("record only approved marker text; capture mismatch digests separately")
@@ -266,8 +339,16 @@ func verifyPilotDirection(row pilotDirection, expected pilotBuild, expectedKind 
 	if x.Submit.ArgsSHA256 != model.Digest(args) {
 		return errors.New("submission arguments do not match the scoped marker request")
 	}
+	r := x.Replay
+	checkReplaySubmit := func(submit pilotCall) bool {
+		return checkCall(submit, "delegate_task", job) && submit.RepoID == repo &&
+			submit.RequestID == x.Submit.RequestID && submit.ArgsSHA256 == x.Submit.ArgsSHA256
+	}
 	if row.Outcome == "INCONCLUSIVE" {
 		// Capture is incomplete after submit. This outcome grants no acceptance.
+		if delivery != nil && r != nil && !checkReplaySubmit(r.Submit) {
+			return errors.New("replay submission differs from the independent delivery")
+		}
 		return nil
 	}
 	if !slices.Contains([]string{"get_job_status", "wait_jobs"}, x.Terminal.Tool) || !checkCall(x.Terminal, x.Terminal.Tool, job) ||
@@ -275,9 +356,8 @@ func verifyPilotDirection(row pilotDirection, expected pilotBuild, expectedKind 
 		!model.Terminal(x.JobStatus) || x.AuditStatus != x.JobStatus || x.ResultStatus != x.JobStatus {
 		return errors.New("terminal, audit and result must agree on the submitted job")
 	}
-	r := x.Replay
-	if r != nil && (!checkCall(r.Submit, "delegate_task", job) || r.Submit.RepoID != repo || r.Submit.RequestID != x.Submit.RequestID ||
-		r.Submit.ArgsSHA256 != x.Submit.ArgsSHA256 || !checkCall(r.Audit, "get_routing_audit", job) || !checkCall(r.Result, "get_job_result", job) ||
+	if r != nil && (!checkReplaySubmit(r.Submit) ||
+		!checkCall(r.Audit, "get_routing_audit", job) || !checkCall(r.Result, "get_job_result", job) ||
 		r.AttemptCount != len(x.Attempts) || r.SummarySHA256 != x.SummarySHA256) {
 		return errors.New("identical replay must preserve job, result digest and attempt count")
 	}
@@ -336,11 +416,18 @@ func verifyPilotDirection(row pilotDirection, expected pilotBuild, expectedKind 
 	return nil
 }
 
-// Run once per captured row. A passing test validates the recorded outcome,
-// including negative outcomes. It does not by itself sign a release.
+// Run once per captured row. Set AHENK_PILOT_DELIVERY and
+// AHENK_PILOT_DELIVERY_SHA256 together to use an independent delivery document.
+// A passing test validates the recorded outcome, including negative outcomes.
+// Release sign-off remains a separate operator action.
 func TestRecordedPilotDirection(t *testing.T) {
 	path := os.Getenv("AHENK_PILOT_RECORD")
+	deliveryPath, pathSet := os.LookupEnv("AHENK_PILOT_DELIVERY")
+	deliveryDigest, digestSet := os.LookupEnv("AHENK_PILOT_DELIVERY_SHA256")
 	if path == "" {
+		if pathSet || digestSet {
+			t.Fatal("AHENK_PILOT_RECORD is required with pilot delivery pins")
+		}
 		t.Skip("no recorded operator evidence supplied")
 	}
 	f, err := os.Open(path)
@@ -356,6 +443,12 @@ func TestRecordedPilotDirection(t *testing.T) {
 		id: os.Getenv("AHENK_PILOT_ID"), arch: os.Getenv("AHENK_PILOT_ARCH"), base: os.Getenv("AHENK_PILOT_BASE_SHA"),
 		manifest: os.Getenv("AHENK_PILOT_MANIFEST_SHA256"), snapshot: os.Getenv("AHENK_PILOT_SOURCE_SHA256"), binary: os.Getenv("AHENK_PILOT_BINARY_SHA256"),
 	}
+	if pathSet || digestSet {
+		expected.delivery, err = readPilotDelivery(deliveryPath, deliveryDigest)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := verifyPilotDirection(row, expected, readiness.EvidenceKindLive); err != nil {
 		t.Fatal(err)
 	}
@@ -366,4 +459,12 @@ func TestRecordedPilotDirection(t *testing.T) {
 		}
 	}
 	t.Logf("%s %s %s (marker scope only)", row.ID, row.Kind, row.Outcome)
+}
+
+func TestPilotPreflightCoversMatrix(t *testing.T) {
+	for id, arch := range map[string]string{"i01": "amd64", "i02": "amd64", "i03": "amd64", "i04": "amd64", "i05": "amd64", "i06": "amd64", "i07": "amd64", "i08": "amd64", "m01": "arm64", "m02": "arm64", "m03": "arm64", "m04": "arm64"} {
+		if pilotRoutes[id].arch != arch {
+			t.Errorf("%s needs %s", id, arch)
+		}
+	}
 }

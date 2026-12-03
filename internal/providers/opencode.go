@@ -30,20 +30,20 @@ import (
 
 const (
 	openCodePath = "/Applications/OpenCode.app/Contents/Resources/opencode-cli"
-	// Audited v2.2.6 Intel build. A new binary requires a fresh review of the
-	// experimental stateless route and anonymous provider behavior.
+	// Exact subject of historical legacy transport, private-source and writer evidence.
 	openCodeFingerprint = "bfd1f79c2fb005246c56d0e9fb472206c22782d065872d71c26f01f3eb3a0a82"
 	openCodeGenerate    = "/api/experimental/generate/text"
 )
 
-// OpenCodeIdentityMatches verifies the audited anonymous provider and binary.
+// OpenCodeIdentityMatches checks the namespace and observed fingerprint format.
 // The selected model still requires a zero-price check in the local catalog.
 func OpenCodeIdentityMatches(qualifiedModel, fingerprint string) bool {
 	id, ok := strings.CutPrefix(qualifiedModel, "opencode/")
-	return ok && model.ValidID(id) && (fingerprint == openCodeFingerprint || fingerprint == openCode241Fingerprint)
+	return ok && model.ValidID(id) && model.ValidSHA256(fingerprint)
 }
 
 type openCodeRuntime struct {
+	path        string
 	fingerprint string
 	url         string
 	password    string
@@ -91,12 +91,12 @@ func loopbackURL(raw string) (string, error) {
 
 // The provider's documented stdio lease closes when the controller exits,
 // including a hard kill. A bounded group check confirms normal cleanup.
-func withOpenCode(ctx context.Context, dir string, catalog []byte, native bool, work func(openCodeRuntime) error) error {
+func withOpenCode(ctx context.Context, dir string, binary openCodeBinary, catalog []byte, native bool, work func(openCodeRuntime) error) error {
 	var config string
 	if native {
 		config = openCodeNativeConfig
 	}
-	return withOpenCodeWorkspace(ctx, dir, "", config, catalog, work)
+	return withOpenCodeWorkspace(ctx, dir, "", config, catalog, binary, work)
 }
 
 func cleanupOpenCodeSession(dir, isolated string, lease *os.File) error {
@@ -109,13 +109,12 @@ func cleanupOpenCodeSession(dir, isolated string, lease *os.File) error {
 	return nil
 }
 
-func withOpenCodeWorkspace(ctx context.Context, dir, cwd, config string, catalog []byte, work func(openCodeRuntime) error) (result error) {
-	return withOpenCodeWorkspacePinned(ctx, dir, cwd, config, catalog, openCodeFingerprint, work)
-}
-
-func withOpenCodeWorkspacePinned(ctx context.Context, dir, cwd, config string, catalog []byte, expected string, work func(openCodeRuntime) error) (result error) {
-	if hash, err := Fingerprint(openCodePath); err != nil || hash != expected || !openCodeIntelBuild(expected, runtime.GOOS, runtime.GOARCH) {
-		return model.Error("BINARY_CHANGED", "OpenCode executable does not match the audited Intel build")
+func withOpenCodeWorkspace(ctx context.Context, dir, cwd, config string, catalog []byte, binary openCodeBinary, work func(openCodeRuntime) error) (result error) {
+	if !openCodePlatform(runtime.GOOS, runtime.GOARCH) || !model.ValidSHA256(binary.fingerprint) {
+		return model.Error("BINARY_UNVERIFIED", "unsupported OpenCode executable or platform")
+	}
+	if err := verifyCLIBinary(binary.path, binary.fingerprint); err != nil {
+		return err
 	}
 	isolated, err := os.MkdirTemp(dir, "oc-")
 	if err != nil {
@@ -156,7 +155,7 @@ func withOpenCodeWorkspacePinned(ctx context.Context, dir, cwd, config string, c
 			return err
 		}
 	}
-	cmd := exec.Command(openCodePath, "serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0", "--log-level", "error")
+	cmd := exec.Command(binary.path, "serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0", "--log-level", "error")
 	cmd.Dir = cwd
 	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -240,7 +239,15 @@ func withOpenCodeWorkspacePinned(ctx context.Context, dir, cwd, config string, c
 	transport := &http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: 32 << 10}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return work(openCodeRuntime{fingerprint: expected, url: addr, password: password, workdir: cwd, http: client})
+	if err := verifyCLIBinary(binary.path, binary.fingerprint); err != nil {
+		return err
+	}
+	defer func() {
+		if drift := verifyCLIBinary(binary.path, binary.fingerprint); drift != nil {
+			result = errors.Join(result, drift)
+		}
+	}()
+	return work(openCodeRuntime{path: binary.path, fingerprint: binary.fingerprint, url: addr, password: password, workdir: cwd, http: client})
 }
 
 func (o openCodeRuntime) request(ctx context.Context, method, path string, input, out any) error {
@@ -249,6 +256,11 @@ func (o openCodeRuntime) request(ctx context.Context, method, path string, input
 	if input != nil {
 		data, err = json.Marshal(input)
 		if err != nil {
+			return err
+		}
+	}
+	if o.path != "" && method == http.MethodPost && (strings.HasSuffix(path, "/prompt") || path == openCodeGenerate) {
+		if err := verifyCLIBinary(o.path, o.fingerprint); err != nil {
 			return err
 		}
 	}
@@ -500,25 +512,30 @@ type openCodeCatalogModel struct {
 }
 
 func (o openCodeRuntime) catalog(ctx context.Context) ([]openCodeCatalogModel, error) {
-	timeout := 12 * time.Second
-	if o.fingerprint == openCode241Fingerprint {
-		timeout = 20 * time.Second
-	}
-	probe, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	if o.fingerprint == openCode241Fingerprint {
-		if err := o.waitProviderPlugin(probe); err != nil {
-			return nil, err
-		}
+	if err := o.waitProviderPlugin(ctx); err != nil {
+		return nil, err
 	}
+	return o.modelInventory(ctx, true)
+}
+
+// The reviewed legacy adapter predates the plugin readiness interface.
+func (o openCodeRuntime) legacyCatalog(ctx context.Context) ([]openCodeCatalogModel, error) {
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	return o.modelInventory(ctx, false)
+}
+
+func (o openCodeRuntime) modelInventory(ctx context.Context, requireLocation bool) ([]openCodeCatalogModel, error) {
 	var result struct {
 		Location openCodeNativeLocation `json:"location"`
 		Data     []openCodeCatalogModel `json:"data"`
 	}
-	if err := o.request(probe, http.MethodGet, "/api/model", nil, &result); err != nil {
+	if err := o.request(ctx, http.MethodGet, "/api/model", nil, &result); err != nil {
 		return nil, err
 	}
-	if o.fingerprint == openCode241Fingerprint && (result.Location.Directory != o.workdir || result.Data == nil) {
+	if result.Data == nil || (requireLocation || result.Location.Directory != "") && result.Location.Directory != o.workdir {
 		return nil, model.Error("INVALID_OUTPUT", "OpenCode model inventory location is unverified")
 	}
 	return result.Data, nil
@@ -540,60 +557,74 @@ func openCodeFreeModels(models []openCodeCatalogModel) map[string]bool {
 }
 
 type OpenCodeCatalogProbe struct {
+	BinaryVersion string   `json:"binary_version,omitempty"`
 	Fingerprint   string   `json:"fingerprint"`
 	Models        []string `json:"zero_price_anonymous_chat_models"`
 	CatalogSHA256 string   `json:"catalog_sha256,omitempty"`
 	Quota         []Quota  `json:"quota"`
 }
 
-// ProbeOpenCodeCatalog intersects the current public projection with the isolated pinned server.
-func ProbeOpenCodeCatalog(ctx context.Context, dir string) (OpenCodeCatalogProbe, error) {
-	fp, err := Fingerprint(openCodePath)
-	if err == nil && fp == openCode241Fingerprint {
-		snap, err := loadCurrentSnapshot(ctx)
+// ProbeOpenCodeCatalog compares the live public catalog with the chosen
+// executable's isolated inventory. A nil configuration selects the App CLI.
+func ProbeOpenCodeCatalog(ctx context.Context, dir string, cfg *model.ProviderConfig, longCat bool) (OpenCodeCatalogProbe, error) {
+	path, pin := openCodePath, ""
+	if cfg != nil {
+		path, pin = cfg.Path, cfg.ExpectedBinarySHA256
+	}
+	fp, err := Fingerprint(path)
+	if err != nil {
+		return OpenCodeCatalogProbe{}, model.Error("BINARY_UNVERIFIED", "OpenCode executable is unavailable or untrusted")
+	}
+	if pin != "" && pin != fp {
+		return OpenCodeCatalogProbe{}, model.Error("BINARY_CHANGED", "OpenCode executable differs from the configured pin")
+	}
+	binary := openCodeBinary{path, fp, observedBinaryVersion(ctx, path)}
+	public, err := fetchOpenCodePublicCatalog(ctx)
+	if err != nil {
+		return OpenCodeCatalogProbe{}, err
+	}
+	snapshot, err := currentOpenCodeCatalog(public)
+	if err != nil {
+		return OpenCodeCatalogProbe{}, err
+	}
+	var catalog []byte
+	if longCat {
+		catalog, err = projectOpenCodeLongCatCatalog(public)
 		if err != nil {
 			return OpenCodeCatalogProbe{}, err
 		}
-		out := OpenCodeCatalogProbe{Fingerprint: fp, CatalogSHA256: model.Hash(snap.projection), Models: []string{}, Quota: []Quota{}}
-		err = withCurrentOpenCode(ctx, dir, snap, func(o openCodeRuntime, local []openCodeCatalogModel) error {
-			for id := range snap.matching(local) {
-				out.Models = append(out.Models, "opencode/"+id)
-			}
-			slices.Sort(out.Models)
-			for _, id := range out.Models {
-				q := UnknownQuota("opencode")
-				q.Model, q.OpenCodeAccount, q.OpenCodeProvider, q.Source = id, model.OpenCodeAnonymous, "opencode", "local_catalog"
-				out.Quota = append(out.Quota, q)
-			}
-			return nil
-		})
-		return out, err
+		snapshot = currentSnapshot{entries: map[string]json.RawMessage{openCodeLongCatModelID: snapshot.entries[openCodeLongCatModelID]}, projection: catalog}
 	}
-	if err != nil || fp != openCodeFingerprint {
-		return OpenCodeCatalogProbe{}, model.Error("BINARY_CHANGED", "OpenCode executable does not match either audited Intel build")
+	if fp == openCodeFingerprint {
+		return probeOpenCodeCatalog(ctx, dir, binary, catalog, snapshot)
 	}
-	snap, err := loadCurrentSnapshot(ctx)
-	if err != nil {
-		return OpenCodeCatalogProbe{}, err
-	}
-	return probeOpenCodeCatalog(ctx, dir, nil, snap)
+	return probeCurrentCatalog(ctx, dir, binary, snapshot)
 }
 
-func ProbeOpenCodeLongCatCatalog(ctx context.Context, dir string) (OpenCodeCatalogProbe, error) {
-	catalog, err := loadOpenCodeLongCatCatalog(ctx)
-	if err != nil {
-		return OpenCodeCatalogProbe{}, err
-	}
-	return probeOpenCodeCatalog(ctx, dir, catalog, currentSnapshot{})
+func probeCurrentCatalog(ctx context.Context, dir string, binary openCodeBinary, snap currentSnapshot) (OpenCodeCatalogProbe, error) {
+	out := OpenCodeCatalogProbe{Fingerprint: binary.fingerprint, BinaryVersion: binary.version, CatalogSHA256: model.Hash(snap.projection), Models: []string{}, Quota: []Quota{}}
+	err := withCurrentOpenCode(ctx, dir, binary, snap, func(o openCodeRuntime, local []openCodeCatalogModel) error {
+		for id := range snap.matching(local) {
+			out.Models = append(out.Models, "opencode/"+id)
+		}
+		slices.Sort(out.Models)
+		for _, id := range out.Models {
+			q := UnknownQuota("opencode")
+			q.Model, q.OpenCodeAccount, q.OpenCodeProvider, q.Source = id, model.OpenCodeAnonymous, "opencode", "local_catalog"
+			out.Quota = append(out.Quota, q)
+		}
+		return nil
+	})
+	return out, err
 }
 
-func probeOpenCodeCatalog(ctx context.Context, dir string, catalog []byte, snap currentSnapshot) (OpenCodeCatalogProbe, error) {
-	out := OpenCodeCatalogProbe{Fingerprint: openCodeFingerprint, Models: []string{}, Quota: []Quota{}}
+func probeOpenCodeCatalog(ctx context.Context, dir string, binary openCodeBinary, catalog []byte, snap currentSnapshot) (OpenCodeCatalogProbe, error) {
+	out := OpenCodeCatalogProbe{Fingerprint: binary.fingerprint, BinaryVersion: binary.version, Models: []string{}, Quota: []Quota{}}
 	if len(catalog) != 0 {
 		out.CatalogSHA256 = model.Hash(catalog)
 	}
-	err := withOpenCode(ctx, dir, catalog, false, func(o openCodeRuntime) error {
-		models, err := o.catalog(ctx)
+	err := withOpenCode(ctx, dir, binary, catalog, false, func(o openCodeRuntime) error {
+		models, err := o.legacyCatalog(ctx)
 		if err != nil {
 			return err
 		}
@@ -616,10 +647,16 @@ func probeOpenCodeCatalog(ctx context.Context, dir string, catalog []byte, snap 
 	return out, err
 }
 
-func runOpenCode(ctx context.Context, dir string, c model.Capability, t model.Task, files map[string]string, handoffs []model.Handoff, grant *model.PrivateSourcePolicy) (execution.FixtureInput, error) {
+func runOpenCode(ctx context.Context, dir string, binary openCodeBinary, c model.Capability, t model.Task, files map[string]string, handoffs []model.Handoff, grant *model.PrivateSourcePolicy) (execution.FixtureInput, error) {
 	var out execution.FixtureInput
-	if !OpenCodeTaskAllowed(c, t) || c.Fingerprint == openCode241Fingerprint && len(handoffs) != 0 {
-		return out, model.Error("POLICY_DENIED", "OpenCode 2.4.1 requires a verified synthetic read-only route")
+	if !OpenCodeTaskAllowed(c, t) || c.Fingerprint != openCodeFingerprint && len(handoffs) != 0 {
+		return out, model.Error("POLICY_DENIED", "OpenCode requires a verified synthetic read-only route")
+	}
+	if !model.ValidSHA256(c.Fingerprint) || binary.fingerprint != c.Fingerprint {
+		return out, model.Error("BINARY_UNVERIFIED", "OpenCode worker is absent from this registry")
+	}
+	if err := verifyCLIBinary(binary.path, c.Fingerprint); err != nil {
+		return out, err
 	}
 	private := t.DataClass == model.PrivateSourceData
 	if private && (!grant.Allows(c, t, time.Now()) || len(handoffs) != 0) {
@@ -654,7 +691,7 @@ func runOpenCode(ctx context.Context, dir string, c model.Capability, t model.Ta
 		if !native || !OpenCodeIdentityMatches(c.Model, c.Fingerprint) || len(handoffs) != 0 {
 			return out, model.Error("POLICY_DENIED", "OpenCode native child requires the pinned synthetic route")
 		}
-		return runOpenCodeChild(ctx, dir, id, t.Objective, t.NativeChildBackground)
+		return runOpenCodeChild(ctx, dir, binary, id, t.Objective, t.NativeChildBackground)
 	}
 	if t.FollowUp != "" && (!native || len(handoffs) != 0) {
 		return out, model.Error("POLICY_DENIED", "OpenCode continuation requires the native read-only route")
@@ -678,19 +715,19 @@ func runOpenCode(ctx context.Context, dir string, c model.Capability, t model.Ta
 	if t.OpenCodeRecheck {
 		prompt = string(input)
 	}
-	if c.Fingerprint == openCode241Fingerprint {
+	if c.Fingerprint != openCodeFingerprint {
 		snap, err := loadCurrentSnapshot(ctx)
 		if err != nil {
 			return out, err
 		}
-		err = withCurrentOpenCode(ctx, dir, snap, func(o openCodeRuntime, local []openCodeCatalogModel) error {
+		err = withCurrentOpenCode(ctx, dir, binary, snap, func(o openCodeRuntime, local []openCodeCatalogModel) error {
 			out, err = o.runCurrentNative(ctx, snap, local, c, t, "Do not use tools or read/change files. "+prompt)
 			return err
 		})
 		return out, err
 	}
-	err = withOpenCode(ctx, dir, catalog, native, func(o openCodeRuntime) error {
-		models, err := o.catalog(ctx)
+	err = withOpenCode(ctx, dir, binary, catalog, native, func(o openCodeRuntime) error {
+		models, err := o.legacyCatalog(ctx)
 		if err != nil {
 			return err
 		}

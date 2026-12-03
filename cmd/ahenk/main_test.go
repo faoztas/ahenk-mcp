@@ -7,11 +7,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -25,7 +27,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && slices.Contains([]string{"serve", "routing", "readiness", "m1-request", "_supervise_fixture", "_fixture_worker", "_supervise_go_check"}, os.Args[1]) {
+	if len(os.Args) > 1 && slices.Contains([]string{"help", "--help", "-h", "serve", "routing", "readiness", "m1-request", "_supervise_fixture", "_fixture_worker", "_supervise_go_check"}, os.Args[1]) {
 		main()
 		os.Exit(0)
 	}
@@ -1270,8 +1272,12 @@ func TestLocalTestTimeoutPolicy(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(`{}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := localTest([]string{"--config", cfgPath, "--timeout", "18m"}); err == nil || !strings.Contains(err.Error(), "canonical Git root") {
-		t.Fatalf("18-minute request should reach Swift config validation, got %v", err)
+	want := "local Swift verification requires macOS"
+	if runtime.GOOS == "darwin" {
+		want = "canonical Git root"
+	}
+	if err := localTest([]string{"--config", cfgPath, "--timeout", "18m"}); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("18-minute request should reach Swift verification and report %q, got %v", want, err)
 	}
 	if err := localTest([]string{"--config", cfgPath, "--timeout", "18m1s"}); err == nil || !strings.Contains(err.Error(), "18 minutes") {
 		t.Fatalf("expected 18-minute timeout limit in the error, got %v", err)
@@ -1291,6 +1297,26 @@ func TestUsageListsPublicCommands(t *testing.T) {
 	}
 }
 
+func TestCLIHelpExitsSuccessfully(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"help"}, "ahenk serve --stdio --config FILE"},
+		{[]string{"--help"}, "ahenk serve --stdio --config FILE"},
+		{[]string{"-h"}, "ahenk serve --stdio --config FILE"},
+		{[]string{"serve", "--help"}, "-config"},
+		{[]string{"readiness", "-h"}, "-config"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			out, err := exec.CommandContext(t.Context(), os.Args[0], tc.args...).CombinedOutput()
+			if err != nil || !strings.Contains(string(out), tc.want) || strings.Contains(string(out), "ahenk:") {
+				t.Fatalf("expected successful usage output containing %q, got %v: %s", tc.want, err, out)
+			}
+		})
+	}
+}
+
 func TestProbeAGYChecksEveryConfiguredEntry(t *testing.T) {
 	state := t.TempDir()
 	cfgPath := filepath.Join(state, "config.json")
@@ -1306,7 +1332,7 @@ func TestProbeAGYChecksEveryConfiguredEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = run([]string{"probe-agy", "--config", cfgPath})
-	if err == nil || !strings.Contains(err.Error(), "supported pinned distribution") || !strings.Contains(err.Error(), "requires an exact model") {
+	if err == nil || !strings.Contains(err.Error(), "executable is unavailable or untrusted") || !strings.Contains(err.Error(), "requires an exact model") {
 		t.Fatalf("expected validation errors from both AGY entries, got %v", err)
 	}
 }
@@ -1350,5 +1376,29 @@ func TestPrivateBriefDigestValidation(t *testing.T) {
 				t.Fatalf("expected invalid brief %q to be rejected", tc.name)
 			}
 		})
+	}
+}
+
+func TestOpenCodeCatalogProbeHonorsSelectedWorker(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "worker")
+	if err = os.WriteFile(path, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := model.Config{StateDir: dir, Providers: []model.ProviderConfig{{ID: "opencode", Path: path, ExpectedBinarySHA256: model.Hash([]byte("different worker"))}}}
+	data, _ := json.Marshal(cfg)
+	file := filepath.Join(dir, "ahenk.json")
+	if err = os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"--config", file}, {"--longcat", "--config", file}} {
+		err := probeOpenCodeCatalog(args)
+		var fault *model.Fault
+		if !errors.As(err, &fault) || fault.Code != "BINARY_CHANGED" {
+			t.Fatalf("configured catalog worker: %v", err)
+		}
 	}
 }

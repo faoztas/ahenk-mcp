@@ -51,6 +51,8 @@ type ModelAudit struct {
 	Context      int         `json:"context_tokens,omitempty"`
 	ToolMetadata bool        `json:"catalog_tool_use,omitempty"`
 	Pricing      *AuditPrice `json:"pricing,omitempty"`
+
+	BinaryVersion string `json:"binary_version,omitempty"`
 }
 
 type AuditPrice struct {

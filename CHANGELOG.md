@@ -1,8 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
+- Added GitHub release archives for macOS and Linux on amd64 and arm64, with a single verified SHA-256 manifest and upstream license notices.
+- Added successful `ahenk --help` output and made subcommand help exit successfully.
+- Expanded native CI to Apple Silicon macOS and Ubuntu on amd64 and arm64.
 - Added repository routing presets, one-job overrides and a local operator panel. The MCP routing audit exposes the initial choice and actual attempts.
+- Returned JSON text alongside structured MCP tool results for clients that read text content.
+- Marked job reads and discovery as read-only MCP tools. Added working-directory lookup for existing repository registrations, connection identity on lookup errors, and scoped catalog refresh guidance.
+- Expanded dynamic OpenCode Free discovery to eligible models with optional cache-write pricing. Free routes keep numeric quota unknown, and unscoped rate limits affect the model that returned them.
+- Standardized new AGY routing and quota records on the `agy` provider ID and preserved historical records.
+- Added worker lifecycle and IPC diagnostics. Current OpenCode Free discovery uses trusted installed binaries and current zero-price catalog evidence for the synthetic read-only pilot.
 - Added two-client IPC and restart coverage for the extracted Intel package. Candidate qualification is tracked in the [goal ledger](docs/goal-status.md).
 
 ## 0.3.0-beta.1

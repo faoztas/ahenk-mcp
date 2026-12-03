@@ -56,7 +56,7 @@ func routingTestServerWithProfile(t *testing.T, profile model.RoutingProfile) (*
 			"test-repo": {
 				DefaultRoutingProfile: profile, Root: repoDir,
 				AllowedPaths: []string{"."},
-				Providers:    []string{"codex", "antigravity", "opencode"},
+				Providers:    []string{"codex", "agy", "opencode"},
 			},
 		},
 	}
@@ -181,9 +181,9 @@ func TestDelegateTaskCodexQuotaExhaustedFailover(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected route_decision in response, got %v", res)
 	}
-	// With Codex exhausted, router must select antigravity/gemini-4-argon!
-	if rd["selected_model"] != "antigravity/gemini-4-argon" {
-		t.Fatalf("expected failover to antigravity/gemini-4-argon, got %v", rd["selected_model"])
+	// With Codex exhausted, router must select agy/gemini-4-argon!
+	if rd["selected_model"] != "agy/gemini-4-argon" {
+		t.Fatalf("expected failover to agy/gemini-4-argon, got %v", rd["selected_model"])
 	}
 
 	jobID, ok := res["job_id"].(string)
@@ -194,8 +194,8 @@ func TestDelegateTaskCodexQuotaExhaustedFailover(t *testing.T) {
 	if err != nil || len(audit) == 0 {
 		t.Fatalf("expected audit logged, got err=%v audit=%v", err, audit)
 	}
-	if audit[0].AssignedModel != "antigravity/gemini-4-argon" {
-		t.Fatalf("expected audit assigned model antigravity/gemini-4-argon, got %s", audit[0].AssignedModel)
+	if audit[0].AssignedModel != "agy/gemini-4-argon" {
+		t.Fatalf("expected audit assigned model agy/gemini-4-argon, got %s", audit[0].AssignedModel)
 	}
 	if audit[0].DispatchStatus != "DISPATCHED" {
 		t.Fatalf("expected audit dispatch status DISPATCHED, got %s", audit[0].DispatchStatus)
@@ -224,7 +224,7 @@ func TestCircuitBreakerHalfOpenAutoRoutingRegression(t *testing.T) {
 			"test-repo": {
 				Root:         repoDir,
 				AllowedPaths: []string{"."},
-				Providers:    []string{"codex", "antigravity", "opencode"},
+				Providers:    []string{"codex", "agy", "opencode"},
 			},
 		},
 	}
@@ -349,7 +349,7 @@ func TestDelegateTaskAsyncAuditStatusTransition(t *testing.T) {
 			"test-repo": {
 				Root:         repoDir,
 				AllowedPaths: []string{"."},
-				Providers:    []string{"codex", "antigravity", "opencode"},
+				Providers:    []string{"codex", "agy", "opencode"},
 			},
 		},
 	}
@@ -438,7 +438,7 @@ func TestDelegateTaskAutoRetryAfterQuotaChange(t *testing.T) {
 	e.SetQuotaForTest("agy", []providers.Quota{{AccountMatch: "MATCHED", Unit: "percent", State: "KNOWN", Bucket: providers.BarAgyGemini, Remaining: &healthy}})
 	args["request_id"] = "fresh-request"
 	fresh := call(t, session, "delegate_task")
-	if fresh["route_decision"].(map[string]any)["selected_model"] != "antigravity/gemini-4-argon" {
+	if fresh["route_decision"].(map[string]any)["selected_model"] != "agy/gemini-4-argon" {
 		t.Fatal(fresh)
 	}
 	args["request_id"] = "same-request"

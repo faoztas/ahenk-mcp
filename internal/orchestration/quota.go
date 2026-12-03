@@ -45,7 +45,7 @@ func (e *Engine) readQuotasOnce() {
 			break
 		}
 	}
-	for _, provider := range []string{"codex", "agy", "claude", "copilot"} {
+	for _, provider := range []string{"codex", "agy", "claude"} {
 		if e.ctx.Err() != nil {
 			return
 		}
@@ -85,12 +85,14 @@ func (e *Engine) refreshQuotasAsync() {
 }
 
 func (e *Engine) Quota(provider string) []providers.Quota {
-	e.refreshQuotasAsync()
+	if provider != "opencode" {
+		e.refreshQuotasAsync()
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := time.Now().UTC()
 	out := make([]providers.Quota, 0, 8)
-	for _, id := range []string{"codex", "agy", "opencode", "copilot", "claude"} {
+	for _, id := range []string{"codex", "agy", "opencode", "claude"} {
 		if provider != "" && provider != id {
 			continue
 		}
@@ -188,7 +190,8 @@ func (e *Engine) barQuotaLocked(bar string, now time.Time) providers.Quota {
 	case providers.BarCodexBurst, providers.BarCodexWeekly:
 		provider = "codex"
 	case providers.BarOpenCodeFree:
-		provider = "opencode"
+		// OpenCode Free exposes cooldown evidence without a measured balance.
+		return providers.UnknownQuota("opencode")
 	}
 	return scopedQuota(e.quotas[provider], provider, now, func(q providers.Quota) bool {
 		return observerBucket(q.Bucket) == observerBucket(bar)
@@ -352,7 +355,7 @@ func (e *Engine) ActiveCircuitBreakers() []map[string]any {
 		seen[k] = len(out)
 		out = append(out, entry)
 	}
-	for _, p := range []string{"agy", "codex", "claude", "copilot"} {
+	for _, p := range []string{"agy", "codex", "claude"} {
 		if until := e.cooldown[p]; until.After(now) {
 			add(p, "", "provider", "COOLDOWN", until)
 		}
@@ -409,10 +412,10 @@ func (e *Engine) QuotaBars(now time.Time) []QuotaBar {
 	bars := []QuotaBar{
 		{Bucket: providers.BarCodexBurst, Provider: "codex"},
 		{Bucket: providers.BarCodexWeekly, Provider: "codex"},
-		{Bucket: providers.BarAgyGemini, Provider: "antigravity"},
-		{Bucket: providers.BarAgyOpus5h, Provider: "antigravity"},
-		{Bucket: providers.BarAgyOpus, Provider: "antigravity"},
-		{Bucket: providers.BarAgyArgon, Provider: "antigravity"},
+		{Bucket: providers.BarAgyGemini, Provider: "agy"},
+		{Bucket: providers.BarAgyOpus5h, Provider: "agy"},
+		{Bucket: providers.BarAgyOpus, Provider: "agy"},
+		{Bucket: providers.BarAgyArgon, Provider: "agy"},
 		{Bucket: providers.BarOpenCodeFree, Provider: "opencode"},
 	}
 	if e != nil {
